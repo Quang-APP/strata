@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Strata
+GenericName=Disk cleaner and system monitor
+Comment=See what fills the disk, clear what comes back by itself, and watch the machine
+Exec=strata
+Icon=strata
+StartupWMClass=strata
+Categories=System;Utility;Monitor;
+Keywords=disk;clean;cache;trash;cpu;memory;gpu;
+StartupNotify=true

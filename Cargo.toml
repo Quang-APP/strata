@@ -1,0 +1,62 @@
+[workspace]
+members = ["core"]
+exclude = ["vendor"]
+
+[package]
+name = "strata"
+version = "0.2.4"
+edition = "2024"
+description = "See what fills the disk, clear what comes back by itself, and watch the machine"
+license = "Apache-2.0"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["x11","wayland"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["x11","wayland"] }
+# Only the type that GPUI takes pictures in. The systems themselves decode them.
+image = { version = "0.25", default-features = false }
+log = "0.4"
+strata-core = { path = "core" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Compiling the shaders when the app starts saves needing all of Xcode to build it.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+demo = ["strata-core/demo"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
+
+# Quick rebuilds while iterating: cargo build --profile fast
+[profile.fast]
+inherits = "release"
+opt-level = 1
+lto = "off"
+codegen-units = 16
+incremental = true
+strip = true
