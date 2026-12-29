@@ -4,7 +4,7 @@ exclude = ["vendor"]
 
 [package]
 name = "strata"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 description = "See what fills the disk, clear what comes back by itself, and watch the machine"
 license = "Apache-2.0"

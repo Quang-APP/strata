@@ -45,6 +45,8 @@ pub struct Plan {
     pub also: Vec<String>,
     /// Why Strata won't do it.
     pub refused: Option<String>,
+    /// Whether the operating system may ask for administrator authentication.
+    pub needs_admin: bool,
     pub leftovers: Vec<Item>,
 }
 
@@ -66,6 +68,38 @@ pub fn plan(env: &Env, app: &App, all: &[App]) -> Plan {
 /// Removes the app and waits until it is gone. What is in the home folder stays for now.
 pub fn uninstall(app: &App) -> Result<(), String> {
     platform::uninstall(app)
+}
+
+/// Uninstall errors that the desktop can explain without handling passwords.
+#[derive(Debug)]
+pub enum UninstallError {
+    Cancelled,
+    Authentication { reason: String, terminal: String },
+    /// The package manager's plan changed after the person first reviewed it.
+    PlanChanged(Plan),
+    Failed(String),
+}
+impl std::fmt::Display for UninstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Uninstall cancelled."),
+            Self::Authentication { reason, terminal } => write!(f,
+                "{reason}. Use your desktop’s authentication agent, or review the package manager’s prompt in a terminal: {terminal}"),
+            Self::PlanChanged(_) => f.write_str("The package removal plan changed. Review it again."),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Uses the plan the person actually reviewed, rather than silently accepting new dependencies.
+pub fn uninstall_checked(app: &App, approved: &Plan) -> Result<(), UninstallError> {
+    if let Some(reason) = &approved.refused {
+        return Err(UninstallError::Failed(reason.clone()));
+    }
+    #[cfg(target_os = "linux")]
+    { platform::uninstall_checked(app, approved) }
+    #[cfg(not(target_os = "linux"))]
+    { platform::uninstall(app).map_err(UninstallError::Failed) }
 }
 
 /// Folders with one of these names belong to the desktop or to many programs at once.

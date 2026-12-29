@@ -2,18 +2,18 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
 };
 
-use super::{App, Plan};
+use super::{App, Plan, UninstallError};
 use crate::background::run;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Source {
     Apt { package: String },
-    Flatpak { id: String, user: bool },
+    Flatpak { id: String, arch: String, branch: String, installation: String },
     Snap { name: String },
 }
 
@@ -103,12 +103,13 @@ fn read_status(text: &str) -> HashMap<&str, Status> {
         else {
             continue;
         };
+        let was_needed = packages.get(name).is_some_and(|previous: &Status| previous.needed);
         packages.insert(
             name,
             Status {
                 size: field("Installed-Size").and_then(|kib| kib.parse::<u64>().ok()).unwrap_or(0) * 1024,
                 version: field("Version").unwrap_or_default().to_string(),
-                needed: field("Essential") == Some("yes")
+                needed: was_needed || field("Essential") == Some("yes")
                     || field("Protected") == Some("yes")
                     || matches!(field("Priority"), Some("required" | "important")),
             },
@@ -187,37 +188,53 @@ fn packages() -> Vec<App> {
     apps.into_values().collect()
 }
 
+const APT: &str = "/usr/bin/apt-get";
+const PKEXEC: &str = "/usr/bin/pkexec";
+const FLATPAK: &str = "/usr/bin/flatpak";
+const SNAP: &str = "/usr/bin/snap";
+
 fn flatpaks() -> Vec<App> {
-    let mut command = Command::new("flatpak");
-    command.env("LC_ALL", "C").args(["list", "--app", "--columns=application,name,version,installation"]);
+    let mut command = Command::new(FLATPAK);
+    command.env("LC_ALL", "C").args(["list", "--app", "--columns=application,name,version,installation,arch,branch"]);
     let text = run(&mut command).unwrap_or_default();
     text.lines()
         .filter_map(|line| {
             let mut fields = line.split('\t').map(str::trim);
-            let id = fields.next().filter(|id| id.contains('.'))?.to_string();
+            let id = fields.next()?.to_string();
             let name = fields.next().filter(|name| !name.is_empty()).unwrap_or(&id).to_string();
             let version = fields.next().unwrap_or_default();
-            let user = fields.next() == Some("user");
-            let base = if user {
-                PathBuf::from(std::env::var_os("HOME")?).join(".local/share/flatpak")
-            } else {
-                "/var/lib/flatpak".into()
+            let installation = fields.next()?.to_string();
+            let arch = fields.next()?.to_string();
+            let branch = fields.next()?.to_string();
+            let source = Source::Flatpak { id: id.clone(), arch, branch, installation };
+            if !valid_source(&source) {
+                return None;
+            }
+            let Source::Flatpak { arch, branch, installation, .. } = &source else { unreachable!() };
+            let base = match installation.as_str() {
+                "user" => std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+                    .map(|data| data.join("flatpak")),
+                "system" => Some(PathBuf::from("/var/lib/flatpak")),
+                // Named installations may be at arbitrary configured locations.
+                _ => None,
             };
+            let place = if installation == "user" { "user" } else { installation };
             Some(App {
-                note: format!("Flatpak {version}").trim_end().to_string(),
-                size: Some(super::size_of(&base.join("app").join(&id))).filter(|size| *size > 0),
+                note: format!("Flatpak ({place}), {version}").trim_end_matches([',', ' ']).to_string(),
+                size: base.map(|base| super::size_of(&base.join("app").join(&id).join(arch).join(branch))).filter(|size| *size > 0),
                 keys: vec![id.clone()],
                 publisher: None,
-                icons: vec![id.clone()],
+                icons: vec![id],
                 name,
-                source: Source::Flatpak { id, user },
+                source,
             })
         })
         .collect()
 }
 
 fn snaps() -> Vec<App> {
-    let mut command = Command::new("snap");
+    let mut command = Command::new(SNAP);
     command.env("LC_ALL", "C").arg("list");
     let text = run(&mut command).unwrap_or_default();
     text.lines().skip(1).filter_map(read_snap).collect()
@@ -229,9 +246,7 @@ fn read_snap(line: &str) -> Option<App> {
     let &[name, version, revision, .., notes] = fields.as_slice() else {
         return None;
     };
-    let system = ["base", "snapd", "core", "gadget", "kernel", "os"];
-    let part = |note: &str| system.contains(&note);
-    if notes.split(',').any(part) || name.starts_with("gnome-") || name.starts_with("gtk-") {
+    if !is_plain(name) || system_snap(name, notes) {
         return None;
     }
     let file = format!("/var/lib/snapd/snaps/{name}_{revision}.snap");
@@ -246,6 +261,13 @@ fn read_snap(line: &str) -> Option<App> {
         icons: snap_icons(name),
         source: Source::Snap { name: name.to_string() },
     })
+}
+
+fn system_snap(name: &str, notes: &str) -> bool {
+    let system = ["base", "snapd", "core", "gadget", "kernel", "os"];
+    notes.split(',').any(|note| system.contains(&note))
+        || matches!(name, "snapd" | "core")
+        || name.starts_with("gnome-") || name.starts_with("gtk-")
 }
 
 /// The icon of a snap is in the snap itself. Its menu entry says where, or it has the usual name.
@@ -271,86 +293,283 @@ fn is_plain(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "+-._".contains(c))
 }
 
+fn valid_source(source: &Source) -> bool {
+    match source {
+        Source::Apt { package } => is_plain(package) && package.len() >= 2
+            && package.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"+.-".contains(&c)),
+        Source::Flatpak { id, arch, branch, installation } => id.contains('.') && id.split('.').all(is_plain)
+            && is_plain(arch) && is_plain(branch) && is_plain(installation),
+        Source::Snap { name } => is_plain(name) && name.bytes().all(|c| c.is_ascii_lowercase()
+            || c.is_ascii_digit() || b"-_".contains(&c)),
+    }
+}
+
+fn flatpak_place(installation: &str) -> String {
+    match installation {
+        "user" => "--user".into(),
+        "system" => "--system".into(),
+        other => format!("--installation={other}"),
+    }
+}
+
+fn flatpak_ref(id: &str, arch: &str, branch: &str) -> String {
+    format!("app/{id}/{arch}/{branch}")
+}
+
+fn admin_required(source: &Source) -> bool {
+    !matches!(source, Source::Flatpak { installation, .. } if installation == "user")
+}
+
+fn apt_simulate(package: &str) -> Command {
+    let mut command = Command::new(APT);
+    command.env("LC_ALL", "C").env_remove("APT_CONFIG").env_remove("DPKG_ROOT")
+        .env_remove("DPKG_ADMINDIR").args(["-s", "-q", "-o", "APT::Get::AutomaticRemove=false", "purge", "--", package]);
+    command
+}
+
+fn package_base(name: &str) -> &str { name.split(':').next().unwrap_or_default() }
+
+fn apt_plan(package: &str, status: &str, simulation: &str, plan: &mut Plan) {
+    let packages = read_status(status);
+    let critical = protected_packages(status);
+    let needed = |name: &str| NEEDED.contains(&name) || critical.contains(name);
+    if needed(package) {
+        plan.refused = Some(format!("The system needs {package}"));
+        return;
+    }
+    if !packages.contains_key(package) {
+        plan.refused = Some("The package is no longer installed. Refresh the list".into());
+        return;
+    }
+    let gone = read_rehearsal(simulation);
+    // A removal must not silently install or configure unrelated packages, nor
+    // interpret a stale package name as an apt pattern.
+    if !gone.iter().any(|name| package_base(name) == package)
+        || simulation.lines().any(|line| line.starts_with("Inst ") || line.starts_with("Conf "))
+    {
+        plan.refused = Some("APT did not report an unambiguous removal-only plan".into());
+        return;
+    }
+    if let Some(critical) = gone.iter().find(|name| needed(package_base(name))) {
+        plan.refused = Some(format!("The system needs it: {critical} would go too"));
+        return;
+    }
+    let mut removed_target = false;
+    plan.also = gone.into_iter().filter(|name| {
+        if !removed_target && package_base(name) == package {
+            removed_target = true;
+            false
+        } else { true }
+    }).map(str::to_string).collect();
+    plan.also.sort_unstable();
+    plan.also.dedup();
+}
+
 pub fn plan(app: &App) -> Plan {
-    let mut plan = Plan::default();
-    if let Source::Apt { package } = &app.source {
-        if !is_plain(package) {
-            plan.refused = Some("Its package has an odd name".into());
-            return plan;
-        }
-        // A rehearsal, which needs no rights and changes nothing.
-        let mut command = Command::new("apt-get");
-        command.env("LC_ALL", "C").args(["-s", "-q", "purge", package]);
-        match run(&mut command) {
-            Ok(text) => {
-                let gone = read_rehearsal(&text);
-                if let Some(needed) = gone.iter().find(|name| NEEDED.contains(name)) {
-                    plan.refused = Some(format!("The desktop needs it: {needed} would go too"));
-                }
-                plan.also = gone.into_iter().filter(|name| name != package).map(str::to_string).collect();
+    let mut plan = Plan { needs_admin: admin_required(&app.source), ..Default::default() };
+    if !valid_source(&app.source) {
+        plan.refused = Some("Its package has an odd name".into());
+        return plan;
+    }
+    match &app.source {
+        Source::Apt { package } => {
+            // No rights, no locks, and no changes. Repeated immediately before authorization.
+            let status = fs::read_to_string("/var/lib/dpkg/status");
+            match status {
+                Ok(status) => match run(&mut apt_simulate(package)) {
+                    Ok(text) => apt_plan(package, &status, &text, &mut plan),
+                    Err(error) => plan.refused = Some(format!("APT can't remove it: {error}")),
+                },
+                Err(error) => plan.refused = Some(format!("Cannot read installed packages: {error}")),
             }
-            Err(error) => plan.refused = Some(format!("apt can't remove it: {error}")),
         }
+        Source::Snap { name } => {
+            match snap_notes(name) {
+                Ok(Some(notes)) if system_snap(name, &notes) => plan.refused = Some(format!("The system needs {name}")),
+                Ok(Some(_)) => {}
+                Ok(None) => plan.refused = Some("The snap is no longer installed. Refresh the list".into()),
+                Err(error) => plan.refused = Some(format!("Cannot read installed snaps: {error}")),
+            }
+        }
+        Source::Flatpak { .. } => {}
     }
     plan
+}
+
+fn protected_packages(status: &str) -> HashSet<&str> {
+    status.split("\n\n").filter_map(|part| {
+        let field = |name: &str| part.lines().find_map(|line|
+            Some(line.strip_prefix(name)?.strip_prefix(": ")?.trim()));
+        (field("Essential") == Some("yes") || field("Protected") == Some("yes")
+            || matches!(field("Priority"), Some("required" | "important")))
+            .then(|| field("Package")).flatten()
+    }).collect()
+}
+
+fn dpkg_has_files(status: &str, package: &str) -> bool {
+    status.split("\n\n").any(|part| {
+        let field = |name: &str| part.lines().find_map(|line|
+            Some(line.strip_prefix(name)?.strip_prefix(": ")?.trim()));
+        field("Package") == Some(package) && field("Status").is_some_and(|value|
+            !matches!(value.split_ascii_whitespace().last(), Some("not-installed" | "config-files")))
+    })
 }
 
 fn read_rehearsal(text: &str) -> Vec<&str> {
     text.lines()
         .filter_map(|line| line.strip_prefix("Purg ").or_else(|| line.strip_prefix("Remv ")))
-        .filter_map(|line| line.split([' ', ':']).next())
+        .filter_map(|line| line.split_ascii_whitespace().next())
         .collect()
 }
 
-pub fn uninstall(app: &App) -> Result<(), String> {
-    let name = match &app.source {
-        Source::Apt { package } => package,
-        Source::Flatpak { id, .. } => id,
-        Source::Snap { name } => name,
-    };
-    if !is_plain(name) {
-        return Err("Its package has an odd name".into());
-    }
-    let mut command = match &app.source {
-        Source::Apt { package } => {
-            // `pkexec` shows the desktop's own password window.
-            let mut command = Command::new("pkexec");
-            command.args(["/usr/bin/apt-get", "-y", "-q", "purge", package]);
-            command
-        }
-        Source::Flatpak { id, user } => {
-            let mut command = Command::new("flatpak");
-            let place = if *user { "--user" } else { "--system" };
-            command.args(["uninstall", "-y", "--noninteractive", place, id]);
-            command
-        }
-        Source::Snap { name } => {
-            let mut command = Command::new("snap");
-            command.args(["remove", name]);
-            command
-        }
-    };
-    match run(&mut command) {
-        Ok(_) => Ok(()),
-        // What pkexec says when the password window was closed.
-        Err(error) if error.to_string().contains("dismissed") => Err("You cancelled it".into()),
-        Err(error) => Err(error.to_string()),
-    }?;
-    if is_installed(&app.source) {
-        return Err("It is still installed".into());
-    }
-    Ok(())
-}
-
-fn is_installed(source: &Source) -> bool {
+/// No shell and no editable elevated helper. Only the known package-manager
+/// executable is ever elevated. Polkit collects any required password itself.
+fn removal_command(source: &Source) -> (Command, bool) {
     match source {
         Source::Apt { package } => {
-            let text = fs::read_to_string("/var/lib/dpkg/status").unwrap_or_default();
-            read_status(&text).contains_key(package.as_str())
+            let mut command = Command::new(PKEXEC);
+            command.args(["--disable-internal-agent", APT, "-y", "-q", "-o", "APT::Get::AutomaticRemove=false",
+                "-o", "APT::Get::Allow-Remove-Essential=false", "purge", "--", package]);
+            (command, true)
         }
-        Source::Flatpak { .. } => flatpaks().iter().any(|app| app.source == *source),
-        Source::Snap { name } => Path::new("/snap").join(name).join("current").exists(),
+        Source::Flatpak { id, arch, branch, installation } => {
+            let mut command = Command::new(FLATPAK);
+            command.args(["uninstall", "--app", "-y"]);
+            command.arg(flatpak_place(installation));
+            if installation == "user" {
+                command.arg("--noninteractive");
+            }
+            command.arg(flatpak_ref(id, arch, branch));
+            // System Flatpak handles its own Polkit authentication through its system helper.
+            (command, false)
+        }
+        Source::Snap { name } => {
+            let mut command = Command::new(PKEXEC);
+            command.args(["--disable-internal-agent", SNAP, "remove", name]);
+            (command, true)
+        }
     }
+}
+
+fn terminal_command(source: &Source) -> String {
+    // Called only after strict validation. No -y: show the native confirmation again.
+    match source {
+        Source::Apt { package } => format!("sudo /usr/bin/apt-get -o APT::Get::AutomaticRemove=false purge -- {package}"),
+        Source::Snap { name } => format!("sudo /usr/bin/snap remove {name}"),
+        Source::Flatpak { id, arch, branch, installation } =>
+            format!("sudo /usr/bin/flatpak uninstall --app {} {}", flatpak_place(installation), flatpak_ref(id, arch, branch)),
+    }
+}
+
+fn auth_error(source: &Source, reason: String) -> UninstallError {
+    UninstallError::Authentication { reason, terminal: terminal_command(source) }
+}
+
+fn removal_result(source: &Source, elevated: bool, output: io::Result<Output>) -> Result<(), UninstallError> {
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if elevated && error.kind() == io::ErrorKind::NotFound =>
+            return Err(auth_error(source, "Polkit (pkexec) is not installed".into())),
+        Err(error) => return Err(UninstallError::Failed(error.to_string())),
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let full = String::from_utf8_lossy(&output.stderr);
+    let detail = full.lines().map(str::trim).rfind(|line| !line.is_empty())
+        .unwrap_or("The package manager returned an error");
+    let complaint = full.to_ascii_lowercase();
+    if elevated {
+        // pkexec's specified exit status: 126 = user dismissed, 127 = not
+        // authorized/authentication could not be obtained or program error.
+        match output.status.code() {
+            Some(126) => return Err(UninstallError::Cancelled),
+            Some(127) => return Err(auth_error(source, format!("Authentication unavailable, denied, or the package manager could not start ({detail})"))),
+            _ => {}
+        }
+    } else if admin_required(source) {
+        if complaint.contains("cancelled") || complaint.contains("canceled") || complaint.contains("dismissed") {
+            return Err(UninstallError::Cancelled);
+        }
+        if ["not authorized", "not authorised", "not allowed", "authorization", "authentication",
+            "permission denied", "access denied", "polkit"].iter().any(|word| complaint.contains(word)) {
+            return Err(auth_error(source, format!("Authentication unavailable or denied ({detail})")));
+        }
+    }
+    Err(UninstallError::Failed(detail.to_string()))
+}
+
+pub fn uninstall(app: &App) -> Result<(), String> {
+    let approved = plan(app);
+    if let Some(reason) = &approved.refused {
+        return Err(reason.clone());
+    }
+    uninstall_checked(app, &approved).map_err(|error| error.to_string())
+}
+
+pub fn uninstall_checked(app: &App, approved: &Plan) -> Result<(), UninstallError> {
+    uninstall_with(app, approved, plan, |command| command.output(), is_installed)
+}
+
+fn uninstall_with(
+    app: &App,
+    approved: &Plan,
+    read_plan: impl FnOnce(&App) -> Plan,
+    execute: impl FnOnce(&mut Command) -> io::Result<Output>,
+    verify: impl FnOnce(&Source) -> io::Result<bool>,
+) -> Result<(), UninstallError> {
+    if let Some(reason) = &approved.refused {
+        return Err(UninstallError::Failed(reason.clone()));
+    }
+    if !valid_source(&app.source) {
+        return Err(UninstallError::Failed("Its package has an odd name".into()));
+    }
+    // Do not authorize a changed dependency plan. Apt still owns transaction
+    // locking and refuses essential removals; do not claim the rehearsal is atomic.
+    let current = read_plan(app);
+    if current.refused.is_some() || current.also != approved.also {
+        return Err(UninstallError::PlanChanged(current));
+    }
+    let (mut command, elevated) = removal_command(&app.source);
+    command.env("LC_ALL", "C").stdin(Stdio::null());
+    removal_result(&app.source, elevated, execute(&mut command))?;
+    match verify(&app.source) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(UninstallError::Failed("It is still installed".into())),
+        Err(error) => Err(UninstallError::Failed(format!("Could not verify removal: {error}"))),
+    }
+}
+
+/// Query only the relevant package manager; never rescan all app icons or their file sizes.
+fn is_installed(source: &Source) -> io::Result<bool> {
+    match source {
+        Source::Apt { package } => {
+            let text = fs::read_to_string("/var/lib/dpkg/status")?;
+            Ok(dpkg_has_files(&text, package))
+        }
+        Source::Flatpak { id, arch, branch, installation } => {
+            let mut command = Command::new(FLATPAK);
+            command.env("LC_ALL", "C").args(["list", "--app", "--columns=application,arch,branch"])
+                .arg(flatpak_place(installation));
+            let text = run(&mut command)?;
+            Ok(text.lines().any(|line| {
+                let mut fields = line.split('\t').map(str::trim);
+                fields.next() == Some(id.as_str()) && fields.next() == Some(arch.as_str())
+                    && fields.next() == Some(branch.as_str())
+            }))
+        }
+        Source::Snap { name } => Ok(snap_notes(name)?.is_some()),
+    }
+}
+
+fn snap_notes(name: &str) -> io::Result<Option<String>> {
+    let mut command = Command::new(SNAP);
+    command.env("LC_ALL", "C").arg("list");
+    let text = run(&mut command)?;
+    Ok(text.lines().skip(1).find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        (fields.next() == Some(name)).then(|| fields.last().unwrap_or_default().to_string())
+    }))
 }
 
 /// Used by the startup list too.
@@ -380,7 +599,7 @@ mod tests {
         assert!(!packages.contains_key("gone"));
 
         let rehearsal = "Reading package lists...\nPurg gimp [2.10.36]\nRemv libgimp2.0t64:amd64 [2]\n";
-        assert_eq!(read_rehearsal(rehearsal), ["gimp", "libgimp2.0t64"]);
+        assert_eq!(read_rehearsal(rehearsal), ["gimp", "libgimp2.0t64:amd64"]);
     }
 
     #[test]
@@ -400,4 +619,152 @@ mod tests {
         }
         assert!(is_plain("libreoffice-writer") && is_plain("org.gimp.GIMP") && is_plain("g++-13"));
     }
+    fn app(source: Source) -> App {
+        App { name: "Example".into(), note: String::new(), size: None,
+            keys: vec![], icons: vec![], publisher: None, source }
+    }
+
+    fn apt(package: &str) -> Source {
+        Source::Apt { package: package.into() }
+    }
+
+    fn flatpak(installation: &str) -> Source {
+        Source::Flatpak { id: "org.example.App".into(), arch: "x86_64".into(),
+            branch: "stable".into(), installation: installation.into() }
+    }
+
+    fn snap(name: &str) -> Source { Source::Snap { name: name.into() } }
+
+    fn args(command: &Command) -> Vec<&str> {
+        command.get_args().map(|arg| arg.to_str().unwrap()).collect()
+    }
+
+    fn output(code: i32, reason: &str) -> io::Result<Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(Output { status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: vec![], stderr: reason.as_bytes().to_vec() })
+    }
+
+    #[test]
+    fn package_manager_scope_and_elevation_are_exact() {
+        let (command, elevated) = removal_command(&apt("g++"));
+        assert!(elevated);
+        assert_eq!(command.get_program(), PKEXEC);
+        assert_eq!(args(&command), ["--disable-internal-agent", APT, "-y", "-q", "-o",
+            "APT::Get::AutomaticRemove=false", "-o", "APT::Get::Allow-Remove-Essential=false",
+            "purge", "--", "g++"]);
+        let (command, elevated) = removal_command(&snap("spotify"));
+        assert!(elevated);
+        assert_eq!(command.get_program(), PKEXEC);
+        assert_eq!(args(&command), ["--disable-internal-agent", SNAP, "remove", "spotify"]);
+        for (installation, place, interactive) in [
+            ("user", "--user", false), ("system", "--system", true),
+            ("work", "--installation=work", true)
+        ] {
+            let source = flatpak(installation);
+            let (command, elevated) = removal_command(&source);
+            assert!(!elevated);
+            assert_eq!(command.get_program(), FLATPAK);
+            let mut expected = vec!["uninstall", "--app", "-y", place];
+            if !interactive { expected.push("--noninteractive"); }
+            expected.push("app/org.example.App/x86_64/stable");
+            assert_eq!(args(&command), expected);
+            assert_eq!(admin_required(&source), interactive);
+        }
+        assert!(admin_required(&apt("gimp")) && admin_required(&snap("spotify")));
+        assert!(!terminal_command(&apt("gimp")).contains("-y"));
+        assert!(terminal_command(&flatpak("work")).contains("--installation=work app/org.example.App/x86_64/stable"));
+        for odd in ["", "Apt", "--help", "foo;bar", "../foo", "foo:amd64", "foo_bar", "foo bar"] {
+            assert!(!valid_source(&apt(odd)), "{odd}");
+        }
+        assert!(valid_source(&apt("g++")));
+        assert!(!valid_source(&flatpak("--user")));
+        assert!(!valid_source(&snap("foo;bar")));
+    }
+
+    #[test]
+    fn apt_rehearsal_protects_all_system_packages_and_exact_targets() {
+        let status = concat!(
+            "Package: paint\nStatus: install ok installed\nPriority: optional\n\n",
+            "Package: plugin\nStatus: install ok installed\nPriority: optional\n\n",
+            "Package: needed\nStatus: install ok installed\nEssential: yes\n\n",
+            "Package: guard\nStatus: install ok installed\nProtected: yes\n\n",
+            "Package: important\nStatus: install ok installed\nPriority: important\n\n",
+            "Package: partial\nStatus: install reinstreq half-installed\nPriority: required\n\n",
+            "Package: g++\nStatus: install ok installed\nPriority: optional\n"
+        );
+        let mut plan = Plan::default();
+        apt_plan("paint", status, "Purg paint [1]\nRemv plugin:amd64 [1]\n", &mut plan);
+        assert_eq!(plan.also, ["plugin:amd64"]);
+        assert!(plan.refused.is_none());
+        for victim in ["needed", "guard", "important", "partial", "systemd", "guard:arm64"] {
+            let mut plan = Plan::default();
+            apt_plan("paint", status, &format!("Purg paint [1]\nRemv {victim} [2]\n"), &mut plan);
+            assert!(plan.refused.is_some(), "{victim}");
+        }
+        for simulation in ["", "Purg plugin [1]", "Purg paint [1]\nInst plugin [1]", "Purg paint [1]\nConf plugin [1]"] {
+            let mut plan = Plan::default();
+            apt_plan("paint", status, simulation, &mut plan);
+            assert!(plan.refused.is_some(), "{simulation}");
+        }
+        let mut plan = Plan::default();
+        apt_plan("paint+", status, "Purg paint [1]", &mut plan);
+        assert!(plan.refused.is_some());
+        let mut plan = Plan::default();
+        apt_plan("g++", status, "Purg g++ [14]", &mut plan);
+        assert!(plan.refused.is_none());
+        let mut plan = Plan::default();
+        apt_plan("important", status, "Purg important [1]", &mut plan);
+        assert!(plan.refused.is_some());
+        assert!(dpkg_has_files(status, "partial"));
+        assert!(!dpkg_has_files("Package: paint\nStatus: deinstall ok config-files", "paint"));
+        assert!(!dpkg_has_files(status, "gone"));
+    }
+
+    #[test]
+    fn authorization_results_are_not_password_prompts_or_retries() {
+        let source = apt("gimp");
+        assert!(removal_result(&source, true, output(0, "")).is_ok());
+        assert!(matches!(removal_result(&source, true, output(126, "Abgebrochen")),
+            Err(UninstallError::Cancelled)));
+        assert!(matches!(removal_result(&source, true, output(127, "No authentication agent found")),
+            Err(UninstallError::Authentication { .. })));
+        assert!(matches!(removal_result(&source, true, Err(io::ErrorKind::NotFound.into())),
+            Err(UninstallError::Authentication { .. })));
+        assert!(matches!(removal_result(&source, true, output(100, "E: dpkg is locked")),
+            Err(UninstallError::Failed(_))));
+        assert!(matches!(removal_result(&flatpak("system"), false, output(1, "Operation was cancelled")),
+            Err(UninstallError::Cancelled)));
+        assert!(matches!(removal_result(&flatpak("system"), false, output(1, "Not authorized")),
+            Err(UninstallError::Authentication { .. })));
+        assert!(matches!(removal_result(&flatpak("user"), false, output(1, "Permission denied")),
+            Err(UninstallError::Failed(_))));
+        assert!(matches!(removal_result(&snap("spotify"), true, output(126, "")),
+            Err(UninstallError::Cancelled)));
+    }
+
+    #[test]
+    fn checked_uninstall_never_runs_a_changed_or_refused_plan_and_verifies_success() {
+        let app = app(apt("paint"));
+        let approved = Plan { also: vec!["plugin".into()], needs_admin: true, ..Default::default() };
+        let changed = Plan { also: vec!["extra".into()], ..approved.clone() };
+        assert!(matches!(uninstall_with(&app, &approved, |_| changed,
+            |_| panic!("must not elevate a changed plan"), |_| panic!("must not verify")),
+            Err(UninstallError::PlanChanged(_))));
+        let blocked = Plan { refused: Some("Protected".into()), ..approved.clone() };
+        assert!(matches!(uninstall_with(&app, &approved, |_| blocked,
+            |_| panic!("must not elevate a refused plan"), |_| panic!("must not verify")),
+            Err(UninstallError::PlanChanged(_))));
+        assert!(matches!(uninstall_with(&app, &approved, |_| approved.clone(),
+            |_| output(126, ""), |_| panic!("must not verify cancelled")),
+            Err(UninstallError::Cancelled)));
+        assert!(matches!(uninstall_with(&app, &approved, |_| approved.clone(),
+            |_| output(0, ""), |_| Ok(true)), Err(UninstallError::Failed(_))));
+        assert!(matches!(uninstall_with(&app, &approved, |_| approved.clone(),
+            |_| output(0, ""), |_| Err(io::ErrorKind::PermissionDenied.into())), Err(UninstallError::Failed(_))));
+        assert!(uninstall_with(&app, &approved, |_| approved.clone(),
+            |command| { assert_eq!(command.get_program(), PKEXEC); output(0, "") },
+            |_| Ok(false)).is_ok());
+    }
+
 }

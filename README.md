@@ -13,8 +13,8 @@ Windows có thể cảnh báo. Muốn chạy thì bấm More info, rồi Run any
 **Linux** Zorin OS 18, Ubuntu 24.04 trở lên, hoặc bản x86-64 có glibc từ 2.39:
 
 ```sh
-tar xzf strata-0.2.4-linux-x86_64.tar.gz
-./strata-0.2.4/install.sh            # gỡ ra: ./strata-0.2.4/install.sh --remove
+tar xzf strata-0.2.5-linux-x86_64.tar.gz
+./strata-0.2.5/install.sh            # gỡ ra: ./strata-0.2.5/install.sh --remove
 ```
 
 Chỉ ghi vào `~/.local`, không cần sudo. Thiếu thư viện thì: `sudo apt install libxkbcommon-x11-0 libvulkan1`.
@@ -82,8 +82,12 @@ Thêm cho các công cụ mới:
 - Map chỉ xóa trong thư mục home, trừ thư mục được bảo vệ, thư mục đồng bộ và phần của app đã cài. Mặc định là chuyển
   vào Trash. Muốn xóa hẳn thì phải bấm xác nhận thêm lần nữa.
 - Duplicates so từng byte với bản được giữ ngay trước khi chuyển bản thừa vào Trash.
-- Apps chỉ tìm thư mục trùng đúng tên app. Trên Linux, app hỏi thử apt trước để biết gói nào đi theo, và từ
-  chối nếu mất phần nào của desktop.
+- Apps chỉ tìm thư mục trùng đúng tên app. Trên Linux, Strata chạy với quyền người dùng bình thường. APT và Snap
+  chỉ nâng quyền cho lệnh gỡ cài đặt qua hộp thoại Polkit của hệ điều hành. Flatpak cài cho người dùng không cần
+  quyền quản trị; bản cài hệ thống tự hỏi quyền qua Polkit. Strata không đọc hoặc lưu mật khẩu.
+- Strata cho xem gói APT đi kèm trước khi gỡ, kiểm tra lại ngay trước khi xin quyền, và từ chối nếu kế hoạch thay đổi
+  hoặc có gói thiết yếu, được bảo vệ, hoặc phần cần thiết của desktop. Nếu hộp thoại xin quyền không mở hoặc quyền
+  bị từ chối, có thể sao chép lệnh để tự kiểm tra và xác nhận trong terminal. Hủy xác thực thì không dọn phần còn sót.
 - Autopilot chỉ dọn cache, cộng thêm Trash cũ và build cũ nếu bạn bật. Cache của app đang mở thì chờ lần sau.
 - End yêu cầu app tự đóng trước, sau đó mới cho ép tắt. App từ chối đụng tới tiến trình của hệ thống.
 

@@ -17,7 +17,13 @@ if [ "${1:-}" = "--remove" ]; then
 fi
 
 mkdir -p "$bin" "$data/applications" "$data/icons/hicolor/scalable/apps"
-install -m 755 "$here/strata" "$bin/strata"
+# Replace the inode, not its contents, so an update also works while Strata is open.
+tmp=$(mktemp "$bin/.strata.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+install -m 755 "$here/strata" "$tmp"
+mv -fT -- "$tmp" "$bin/strata"
+trap - EXIT HUP INT TERM
 install -m 644 "$here/strata.svg" "$data/icons/hicolor/scalable/apps/strata.svg"
 # The full path works even when ~/.local/bin isn't on PATH.
 sed "s|^Exec=.*|Exec=\"$bin/strata\"|" "$here/strata.desktop" >"$data/applications/strata.desktop"

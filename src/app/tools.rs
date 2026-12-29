@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Bounds, Context, Corners, CursorStyle, Div, FontWeight, InteractiveElement as _, IntoElement as _, KeyDownEvent,
+    AnyElement, Bounds, ClipboardItem, Context, Corners, CursorStyle, Div, FontWeight, InteractiveElement as _, IntoElement as _, KeyDownEvent,
     MouseMoveEvent, ParentElement as _, RenderImage, Role, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, canvas, div, point, prelude::FluentBuilder as _, px, size, uniform_list,
 };
@@ -110,10 +110,72 @@ struct Apps {
     asking: Option<Instant>,
     removing: bool,
     note: Option<Note>,
+    /// A safe command to copy when the desktop cannot authenticate. Never executed here.
+    terminal: Option<String>,
     /// The icons found so far, by where the app comes from. None if an app has none.
     icons: HashMap<String, Option<Arc<RenderImage>>>,
     /// The icon of the chosen app, for the larger place above its details.
     portrait: Option<Arc<RenderImage>>,
+}
+
+impl Apps {
+    fn uninstall_error(&mut self, error: apps::UninstallError) {
+        self.terminal = None;
+        match error {
+            apps::UninstallError::Cancelled => {
+                self.note = Note::new(false, "Uninstall cancelled. Leftovers were kept.");
+            }
+            apps::UninstallError::Authentication { reason, terminal } => {
+                self.note = Note::new(false, format!("{reason}. Leftovers were kept. You can use a terminal to review the removal yourself."));
+                self.terminal = Some(terminal);
+            }
+            apps::UninstallError::PlanChanged(mut current) => {
+                // Keep the person's leftover selection, but require another
+                // explicit confirmation of the new native package plan.
+                if let Some(old) = self.plan.take() {
+                    current.leftovers = old.leftovers;
+                }
+                self.plan = Some(current);
+                self.note = Note::new(false, "The package removal plan changed. Review it again; leftovers were kept.");
+            }
+            apps::UninstallError::Failed(reason) => {
+                // Package managers can report failure after some changes; don't claim
+                // nothing was removed. We never clean leftovers on an unverified removal.
+                self.note = Note::new(false, format!("Could not confirm uninstall. Leftovers were kept. {reason}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod uninstall_ui_tests {
+    use super::*;
+
+    #[test]
+    fn errors_only_offer_a_terminal_for_auth_and_require_a_new_plan() {
+        let mut state = Apps::default();
+        state.uninstall_error(apps::UninstallError::Authentication {
+            reason: "no agent".into(), terminal: "sudo /usr/bin/snap remove example".into(),
+        });
+        assert_eq!(state.terminal.as_deref(), Some("sudo /usr/bin/snap remove example"));
+        assert!(state.note.as_ref().unwrap().text.to_string().contains("no agent"));
+
+        state.uninstall_error(apps::UninstallError::Cancelled);
+        assert!(state.terminal.is_none());
+        assert!(state.note.as_ref().unwrap().text.to_string().contains("cancelled"));
+
+        state.plan = Some(Plan { also: vec!["old".into()], ..Default::default() });
+        state.uninstall_error(apps::UninstallError::PlanChanged(Plan {
+            also: vec!["new".into()], ..Default::default()
+        }));
+        assert_eq!(state.plan.as_ref().unwrap().also, ["new"]);
+        assert!(state.terminal.is_none());
+        assert!(state.note.as_ref().unwrap().text.to_string().contains("Review it again"));
+
+        state.uninstall_error(apps::UninstallError::Failed("package manager error".into()));
+        assert!(state.terminal.is_none());
+        assert!(state.note.as_ref().unwrap().text.to_string().contains("Could not confirm uninstall"));
+    }
 }
 
 /// How wide the icons are in the list, and above the details of an app.
@@ -543,7 +605,8 @@ impl Strata {
             return;
         };
         let apps = &mut self.tools.apps;
-        (apps.chosen, apps.plan, apps.asking, apps.note) = (Some(ix), None, None, None);
+        if apps.removing { return; }
+        (apps.chosen, apps.plan, apps.asking, apps.note, apps.terminal) = (Some(ix), None, None, None, None);
         let old = apps.portrait.take();
         if let Some(old) = old {
             cx.drop_image(old, None);
@@ -589,13 +652,13 @@ impl Strata {
         if apps.removing || plan.refused.is_some() || !meant {
             return;
         }
-        (apps.removing, apps.asking, apps.note) = (true, None, None);
+        (apps.removing, apps.asking, apps.note, apps.terminal) = (true, None, None, None);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let app = &list[ix];
-                    apps::uninstall(app)?;
+                    apps::uninstall_checked(app, &plan)?;
                     // Only now that the app is gone, and only what was ticked.
                     let leftovers: Vec<_> =
                         plan.leftovers.into_iter().filter(|item| item.selected).collect();
@@ -605,7 +668,7 @@ impl Strata {
                     entry.freed = app.size.unwrap_or(0);
                     entry.what = [(app.name.clone(), entry.freed + entry.trashed)].into();
                     let _ = state::remember(&entry);
-                    Ok::<_, String>((app.name.clone(), entry))
+                    Ok::<_, apps::UninstallError>((app.name.clone(), entry))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -630,7 +693,7 @@ impl Strata {
                         this.tools.history = state::history();
                         this.read_disk();
                     }
-                    Err(reason) => apps.note = Note::new(false, format!("Nothing was removed. {reason}.")),
+                    Err(error) => apps.uninstall_error(error),
                 }
                 cx.notify();
             });
@@ -1165,6 +1228,15 @@ impl Strata {
                     .pb(px(14.0)),
             )
             .children(state.note.as_ref().map(|note| note_line(note, colors)));
+        let body = if let Some(command) = &state.terminal {
+            let command = command.clone();
+            body.child(div().px(px(24.0)).pb(px(12.0)).child(
+                quiet(button("copy-uninstall-command", "Copy terminal command"), colors)
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                    })),
+            ))
+        } else { body };
         let Some(plan) = &state.plan else {
             return body.child(muted("Looking at what it left where", colors).px(px(24.0)));
         };
@@ -1197,6 +1269,9 @@ impl Strata {
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |style| style.bg(ink.alpha(0.06)))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    // The worker is using the confirmed selection. Don't show
+                    // a changed tick while authentication/removal is underway.
+                    if this.tools.apps.removing { return; }
                     if let Some(item) = this.tools.apps.plan.as_mut().and_then(|plan| plan.leftovers.get_mut(ix)) {
                         item.selected = !item.selected;
                         cx.notify();
@@ -1225,12 +1300,20 @@ impl Strata {
                 .when(!also.is_empty(), |list| {
                     list.child(title("Goes with it")).child(muted(also, colors).px(px(24.0)).pb(px(12.0)))
                 })
+                .when(plan.needs_admin, |list| {
+                    list.child(title("Administrator permission"))
+                        .child(muted("Your system may ask you to authenticate in its own window. Strata never sees your password.", colors).px(px(24.0)).pb(px(12.0)))
+                })
                 .child(title(if rows.is_empty() { "No leftovers found" } else { "Leftovers" }))
                 .children(rows), colors, cx))
         .child({
             let foot = foot(colors).pt(px(12.0)).pb(px(18.0)).flex().gap(px(10.0));
             if state.removing {
-                foot.child(muted("Waiting for the uninstaller. It may ask you something in a window of its own.", colors))
+                foot.child(muted(if plan.needs_admin {
+                    "Waiting for the system uninstaller. Check for its authentication window."
+                } else {
+                    "Waiting for the uninstaller. It may ask you something in a window of its own."
+                }, colors))
             } else if state.asking.is_some() {
                 foot.child(
                     solid(button("app-yes", "Yes, uninstall"), colors)

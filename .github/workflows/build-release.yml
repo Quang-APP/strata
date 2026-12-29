@@ -1,0 +1,98 @@
+name: Strata build and release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and Linux build prerequisites
+        run: |
+          rustup update stable
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan1 mesa-vulkan-drivers libssl-dev libfontconfig-dev libfreetype-dev lld dbus
+      - name: Run core tests in isolated D-Bus session
+        run: dbus-run-session -- cargo test --locked -p strata-core -j 2
+      - name: Test uninstall UI state and authentication outcomes
+        run: cargo test --locked --profile fast --bin strata uninstall_ui_tests -j 2
+      - name: Build optimized app and package installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -j 2
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          package="strata-$version"
+          mkdir -p "dist/$package"
+          install -m 755 target/release/strata "dist/$package/strata"
+          install -m 755 packaging/install.sh "dist/$package/install.sh"
+          install -m 644 packaging/strata.desktop "dist/$package/strata.desktop"
+          install -m 644 assets/icons/strata.svg "dist/$package/strata.svg"
+          cp LICENSE README.md "dist/$package/"
+          tar -C dist -czf "dist/$package-linux-x86_64.tar.gz" "$package"
+          check=$(mktemp -d)
+          tar -xzf "dist/$package-linux-x86_64.tar.gz" -C "$check"
+          mkdir -p "$check/home" "$check/data" "$check/config"
+          HOME="$check/home" XDG_DATA_HOME="$check/data" XDG_CONFIG_HOME="$check/config" "$check/$package/install.sh"
+          test -x "$check/home/.local/bin/strata"
+          "$check/home/.local/bin/strata" --version 2>&1 | grep -F "$version"
+          cmp "dist/$package/strata" "$check/home/.local/bin/strata"
+          test -f "$check/data/applications/strata.desktop"
+          ! ldd "$check/home/.local/bin/strata" | grep -q 'not found'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-linux-installer
+          path: dist/strata-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        run: rustup update stable
+      - name: Check Windows compilation
+        run: cargo check --locked --workspace -j 2
+
+  release-linux:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-linux-installer
+          path: release
+      - name: Publish verified installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          tag="v${version}-build.${GITHUB_SHA:0:12}"
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" != "$GITHUB_SHA" ]; then
+            echo "A newer main commit exists; skip this release."
+            exit 0
+          fi
+          cd release
+          sha256sum strata-*-linux-x86_64.tar.gz > SHA256SUMS.txt
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already published; preserving its assets."
+            exit 0
+          fi
+          gh release create "$tag" strata-*-linux-x86_64.tar.gz SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --latest --title "Strata $version (Linux)" \
+            --notes "Linux x86_64 installer (Ubuntu/Zorin 24.04 or glibc ≥ 2.39). Extract and run ./install.sh as your normal user. System uninstall operations request authorization only when necessary."
