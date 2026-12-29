@@ -1,5 +1,22 @@
 # Strata
 
+A visual disk cleaner and system monitor for Linux, Windows and macOS, built in Rust with GPUI 0.3.0. Explore your computer as a living landscape: storage is layered earth, CPU activity forms mountains, and memory is underground water.
+
+[Download the latest release](https://github.com/Quang-APP/strata/releases/latest)
+
+![Strata Disk: free space, cleanable files and color-coded storage layers](docs/screenshots/disk.png)
+
+## Screenshots
+
+| Disk map | Vitals |
+| --- | --- |
+| ![Interactive treemap of folders and files in the demo home](docs/screenshots/map.png) | ![Live CPU mountains and memory readings in the Vitals landscape](docs/screenshots/vitals.png) |
+| Explore folder sizes and storage usage. | Watch CPU, memory and other system activity. |
+
+The Tools tab also includes application search and native uninstallation, duplicate detection, startup management, cleanup scheduling, history, and disk health.
+
+*Native Strata 0.2.6 screenshots on Linux, using a fictional demo home. Vitals shows actual readings from the test machine.*
+
 App dọn ổ đĩa và xem máy, cho Linux, Windows và macOS. Viết bằng Rust với GPUI 0.3.0.
 
 Cả app là một vùng đất dài. Bầu trời là dung lượng trống, mỗi tầng đất là một loại rác, núi là CPU,
@@ -150,3 +167,4 @@ chỉ có xung nhịp. App từ Microsoft Store gỡ trong Windows Settings. Tr�
 ## Giấy phép
 
 Mã của Strata và GPUI: Apache-2.0. Font Anybody và Geologica: SIL OFL 1.1, xem `assets/fonts`.
+
