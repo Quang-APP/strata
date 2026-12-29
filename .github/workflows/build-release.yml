@@ -20,8 +20,8 @@ jobs:
           sudo apt-get install -y build-essential clang pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan1 mesa-vulkan-drivers libssl-dev libfontconfig-dev libfreetype-dev lld dbus
       - name: Run core tests in isolated D-Bus session
         run: dbus-run-session -- cargo test --locked -p strata-core -j 2
-      - name: Test uninstall UI state and authentication outcomes
-        run: cargo test --locked --profile fast --bin strata uninstall_ui_tests -j 2
+      - name: Test search and uninstall UI state
+        run: cargo test --locked --profile fast --bin strata -j 2
       - name: Build optimized app and package installer
         shell: bash
         run: |

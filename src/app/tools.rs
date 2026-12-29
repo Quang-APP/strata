@@ -1,15 +1,20 @@
 //! The Tools screen: six rooms of a mine, and a panel for the one that is open.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
+    ops::Range,
+    rc::Rc,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, Corners, CursorStyle, Div, FontWeight, InteractiveElement as _, IntoElement as _, KeyDownEvent,
-    MouseMoveEvent, ParentElement as _, RenderImage, Role, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, canvas, div, point, prelude::FluentBuilder as _, px, size, uniform_list,
+    AnyElement, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Div, ElementInputHandler,
+    EntityInputHandler, FontWeight, InteractiveElement as _, IntoElement as _, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, RenderImage, Role, SharedString,
+    ShapedLine, Stateful, StatefulInteractiveElement as _, Styled as _, TextAlign, TextRun,
+    UTF16Selection, Window, canvas, div, fill, font, point, prelude::FluentBuilder as _, px, size, uniform_list,
 };
 use strata_core::{
     apps::{self, App, Plan},
@@ -25,12 +30,12 @@ use strata_core::{
     tray,
 };
 
-use super::{MARGIN, Strata, View, panel_frame, size_bar, two_lines};
+use super::{MARGIN, Strata, View, panel_frame, search::SearchText, size_bar, two_lines};
 use crate::{
     format,
     palette::Palette,
     scene::{self, blocks::ink_on, mine::{self, Contents, MineScene, ROOMS}},
-    widgets::{DISPLAY, Icon, Spring, Tick, button, icon_button, quiet, solid, switch, tick_box, toggled},
+    widgets::{DISPLAY, TEXT, Icon, Spring, Tick, button, icon_button, quiet, solid, switch, tick_box, toggled},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,7 +108,10 @@ struct Copies {
 struct Apps {
     list: Option<Arc<Vec<App>>>,
     loading: bool,
-    filter: String,
+    search: SearchText,
+    search_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    rows: Arc<Vec<usize>>,
+    largest: u64,
     chosen: Option<usize>,
     plan: Option<Plan>,
     /// When "Uninstall" was pressed the first time.
@@ -119,6 +127,23 @@ struct Apps {
 }
 
 impl Apps {
+    fn refresh_rows(&mut self) {
+        let query = self.search.text().to_lowercase();
+        self.rows = Arc::new(self.list.as_ref().map_or_else(Vec::new, |list| {
+            list.iter().enumerate().filter_map(|(ix, app)| {
+                (query.is_empty() || app.name.to_lowercase().contains(&query)).then_some(ix)
+            }).collect()
+        }));
+    }
+    fn list_changed(&mut self) {
+        self.largest = self.list.as_ref().and_then(|list| list.iter().filter_map(|app| app.size).max()).unwrap_or(1).max(1);
+        self.refresh_rows();
+    }
+    fn clear_search(&mut self) {
+        self.search.clear();
+        self.refresh_rows();
+    }
+
     fn uninstall_error(&mut self, error: apps::UninstallError) {
         self.terminal = None;
         match error {
@@ -175,6 +200,49 @@ mod uninstall_ui_tests {
         state.uninstall_error(apps::UninstallError::Failed("package manager error".into()));
         assert!(state.terminal.is_none());
         assert!(state.note.as_ref().unwrap().text.to_string().contains("Could not confirm uninstall"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod search_ui_tests {
+    use super::*;
+
+    fn app(name: &str, package: &str, bytes: u64) -> App {
+        App { name: name.into(), note: String::new(), size: Some(bytes), keys: vec![],
+            publisher: None, icons: vec![], source: apps::platform::Source::Apt { package: package.into() } }
+    }
+
+    #[test]
+    fn search_rows_follow_current_query_and_installed_list() {
+        let mut state = Apps::default();
+        state.search.replace(None, "pa");
+        state.refresh_rows(); // typing even before asynchronous listing completes
+        assert!(state.rows.is_empty());
+        state.list = Some(Arc::new(vec![app("Paint", "paint", 10),
+            app("Terminal", "terminal", 50), app("Paint Studio", "studio", 40)]));
+        state.list_changed();
+        assert_eq!(state.rows.as_slice(), [0, 2]);
+        assert_eq!(state.largest, 50);
+
+        state.search.select_all();
+        state.search.replace(None, "TERMINAL");
+        state.refresh_rows();
+        assert_eq!(state.rows.as_slice(), [1]);
+
+        state.search.erase(true);
+        state.refresh_rows();
+        assert_eq!(state.rows.as_slice(), [1]);
+        state.search.replace(None, "x");
+        state.refresh_rows();
+        assert!(state.rows.is_empty());
+        state.clear_search();
+        assert_eq!(state.rows.as_slice(), [0, 1, 2]);
+
+        // An uninstall changes the list without allowing a stale row index to
+        // refer to another app. Rebuilding is synchronous to the list update.
+        state.list = Some(Arc::new(vec![app("Terminal", "terminal", 50)]));
+        state.list_changed();
+        assert_eq!(state.rows.as_slice(), [0]);
     }
 }
 
@@ -362,6 +430,94 @@ fn rows_of(groups: &[Group]) -> Vec<(usize, Option<usize>)> {
         .collect()
 }
 
+fn shape_search(search: &SearchText, color: gpui::Hsla, window: &Window) -> ShapedLine {
+    let text = if search.is_empty() { SharedString::from("Type to search") } else { SharedString::from(search.text().to_owned()) };
+    window.text_system().shape_line(text.clone(), px(14.0), &[TextRun {
+        len: text.len(), font: font(TEXT), color, ..Default::default()
+    }], None)
+}
+fn search_shift(line: &ShapedLine, cursor: usize, width: Pixels) -> Pixels {
+    let needed = line.x_for_index(cursor) + px(3.0) - width;
+    if needed <= px(0.0) { return px(0.0); }
+    // Scroll to a glyph boundary so a long query doesn't leave a partial
+    // character at the left edge of the field. The caret still fits.
+    line.runs.iter().flat_map(|run| run.glyphs.iter())
+        .map(|glyph| glyph.position.x).filter(|x| *x >= needed)
+        .fold(line.width, |edge, x| edge.min(x))
+}
+
+impl EntityInputHandler for Strata {
+    fn accepts_text_input(&self, window: &mut Window, _: &mut Context<Self>) -> bool {
+        self.app_search_available() && self.search_focus.is_focused(window)
+    }
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>,
+                      _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        if !self.app_search_available() { return None; }
+        let search = &self.tools.apps.search;
+        let bytes = search.from_utf16(range);
+        *adjusted = Some(search.to_utf16(bytes.clone()));
+        Some(search.text()[bytes].to_owned())
+    }
+    fn selected_text_range(&mut self, _: bool, window: &mut Window,
+                           cx: &mut Context<Self>) -> Option<UTF16Selection> {
+        if !self.accepts_text_input(window, cx) { return None; }
+        let search = &self.tools.apps.search;
+        Some(UTF16Selection { range: search.to_utf16(search.selection()), reversed: search.reversed() })
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.app_search_available().then(|| self.tools.apps.search.marked_utf16()).flatten()
+    }
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.tools.apps.search.unmark();
+        cx.notify();
+    }
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str,
+                             window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_text_input(window, cx) { return; }
+        let search = &mut self.tools.apps.search;
+        let before = search.text().to_owned();
+        search.replace(range, text);
+        if before != search.text() { self.tools.apps.refresh_rows(); }
+        cx.notify();
+    }
+    fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, text: &str,
+        selected: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_text_input(window, cx) { return; }
+        let search = &mut self.tools.apps.search;
+        let before = search.text().to_owned();
+        search.mark(range, text, selected);
+        if before != search.text() { self.tools.apps.refresh_rows(); }
+        cx.notify();
+    }
+    fn bounds_for_range(&mut self, range: Range<usize>, bounds: Bounds<Pixels>,
+                        window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if !self.app_search_available() { return None; }
+        let search = &self.tools.apps.search;
+        let line = shape_search(search, Default::default(), window);
+        let shift = search_shift(&line, search.head(), bounds.size.width);
+        let bytes = search.from_utf16(range);
+        let x = |i| (line.x_for_index(i)-shift).max(px(0.0)).min(bounds.size.width);
+        let (x1, x2) = (x(bytes.start), x(bytes.end));
+        Some(Bounds::new(point(bounds.origin.x+x1.min(x2), bounds.origin.y),
+            size((x2-x1).max(px(1.0)),bounds.size.height)))
+    }
+    fn character_index_for_point(&mut self, point: Point<Pixels>, window: &mut Window,
+                                 _: &mut Context<Self>) -> Option<usize> {
+        if !self.app_search_available() { return None; }
+        let byte = self.search_index_at(point, window);
+        Some(self.tools.apps.search.to_utf16(byte..byte).start)
+    }
+    fn set_selected_text_range(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accepts_text_input(window, cx) {
+            self.tools.apps.search.set_selection_utf16(range);
+            cx.notify();
+        }
+    }
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        self.app_search_available().then(|| self.tools.apps.search.text().encode_utf16().count())
+    }
+}
+
 // ---- What the tools do
 
 impl Strata {
@@ -402,30 +558,95 @@ impl Strata {
                 (apps.plan, apps.asking) = (None, None);
                 return cx.notify();
             }
-            if !apps.filter.is_empty() {
-                apps.filter.clear();
+            if !apps.search.is_empty() {
+                apps.clear_search();
                 return cx.notify();
             }
         }
         self.open_tool(None, cx);
     }
 
-    /// Typing filters the list of apps. Returns whether the key was used.
-    pub(super) fn type_filter(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let apps = &mut self.tools.apps;
-        if self.tools.open != Some(Tool::Apps) || apps.chosen.is_some() || apps.list.is_none() {
-            return false;
+    fn app_search_available(&self) -> bool {
+        self.view == View::Tools && self.tools.open == Some(Tool::Apps)
+            && self.tools.apps.chosen.is_none() && !self.tools.apps.removing
+    }
+
+    pub(super) fn focus_tool_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.app_search_available() {
+            window.focus(&self.focus, cx);
+            return;
         }
-        if event.keystroke.key == "backspace" {
-            apps.filter.pop();
-        } else {
-            let typed = event.keystroke.key_char.as_deref().unwrap_or_default();
-            if typed.is_empty() || typed.chars().any(char::is_control) || apps.filter.len() > 40 {
-                return false;
+        if self.search_focus.is_focused(window) { return; }
+        // Open Apps and return from details with the search ready to type.
+        // GPUI must first mount the field and its native input handler; focusing
+        // a newly remounted handle in the old rendered frame can lose input.
+        // Keep the root ready for the very first key, then focus after rendering.
+        window.focus(&self.focus, cx);
+        cx.on_next_frame(window, |this, window, cx| {
+            if this.app_search_available() && this.focus.is_focused(window) {
+                window.focus(&this.search_focus, cx);
+                cx.notify();
             }
-            apps.filter.push_str(typed);
-        }
-        cx.notify();
+        });
+    }
+
+    /// Consume editing shortcuts here, but let printable keys propagate to
+    /// the platform's text input handler, including native IME commits.
+    pub(super) fn app_search_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.app_search_available() { return false; }
+        let direct = !self.search_focus.is_focused(window);
+        if direct && !self.focus.is_focused(window) { return false; }
+        if direct { window.focus(&self.search_focus, cx); }
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let search = &mut self.tools.apps.search;
+        let before = search.text().to_owned();
+        let handled = if (mods.control || mods.platform) && !mods.alt {
+            match key {
+                "a" => { search.select_all(); true }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        search.replace(None, &text);
+                    }
+                    true
+                }
+                "c" | "x" => {
+                    if !search.selection().is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(search.selected_text().to_owned()));
+                        if key == "x" { search.erase(true); }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        } else if !mods.control && !mods.platform && !mods.alt {
+            match key {
+                "backspace" => { search.erase(true); true }
+                "delete" => { search.erase(false); true }
+                "left" | "right" | "home" | "end" => { search.move_caret(key, mods.shift); true }
+                // Filtering is live. Enter must not activate any uninstall control.
+                "enter" => true,
+                _ if direct => {
+                    // The just-focused field may not have painted its native handler yet.
+                    if let Some(text) = event.keystroke.key_char.as_deref() {
+                        search.replace(None, text);
+                        true
+                    } else { false }
+                }
+                _ => false,
+            }
+        } else { false };
+        if handled {
+            if before != search.text() {
+                self.tools.apps.refresh_rows();
+                window.notify_text_input_changed(&self.search_focus);
+            }
+            window.notify_text_selection_changed(&self.search_focus);
+            cx.stop_propagation();
+            cx.notify();
+        } else if direct { cx.notify(); }
+        // No global "1", "2", "n" or other app shortcut while editing.
+        // Unhandled printable input remains available for the native handler.
         true
     }
 
@@ -526,6 +747,7 @@ impl Strata {
             let _ = this.update(cx, |this, cx| {
                 this.tools.apps.loading = false;
                 this.tools.apps.list = Some(Arc::new(list));
+                this.tools.apps.list_changed();
                 this.load_icons(cx);
                 cx.notify();
             });
@@ -690,6 +912,7 @@ impl Strata {
                         });
                         let icons = std::mem::take(&mut apps.icons);
                         *apps = Apps { list, icons, note: Note::new(true, text), ..Apps::default() };
+                        apps.list_changed();
                         this.tools.history = state::history();
                         this.read_disk();
                     }
@@ -854,10 +1077,9 @@ impl Strata {
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
-                // So that typing goes to the window and not to this button.
-                window.focus(&this.focus.clone(), cx);
                 let tool = (this.tools.open != Some(tool)).then_some(tool);
                 this.open_tool(tool, cx);
+                this.focus_tool_input(window, cx);
             }))
             .child(
                 div().font_family(DISPLAY).text_size(px(21.0)).whitespace_nowrap().child(tool.title()),
@@ -897,7 +1119,10 @@ impl Strata {
                     .child(
                         icon_button("tool-close", "Close panel", Icon::Chevron, colors.ink)
                             .tab_index(0)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_tool(None, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_tool(None, cx);
+                                this.focus_tool_input(window, cx);
+                            })),
                     ),
             )
             .child(muted(tool.about(), colors).pt(px(8.0)).pb(px(16.0)));
@@ -1073,36 +1298,97 @@ impl Strata {
             .into_any_element()
     }
 
+    fn app_search_field(&self, colors: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = self.tools.apps.search.clone();
+        let geometry = self.tools.apps.search_bounds.clone();
+        let focus = self.search_focus.clone();
+        let entity = cx.entity();
+        let palette = *colors;
+        let field = div().id("apps-search").track_focus(&self.search_focus).tab_index(0)
+            .role(Role::TextInput).aria_label("Search installed apps")
+            .cursor(CursorStyle::IBeam).flex_1().min_w_0().h_full().px(px(12.0))
+            .rounded(px(7.0)).overflow_hidden()
+            .focus_visible(move |style| style.border_1().border_color(palette.glow.alpha(0.9)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if !this.app_search_available() { return; }
+                let index = this.search_index_at(event.position, window);
+                this.tools.apps.search.set_caret(index, event.modifiers.shift);
+                window.focus(&this.search_focus, cx);
+                window.request_virtual_keyboard();
+                window.notify_text_selection_changed(&this.search_focus);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                geometry.set(Some(bounds));
+                let focused = focus.is_focused(window);
+                window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                let color = if snapshot.is_empty() { palette.muted.alpha(1.0) } else { palette.ink.alpha(1.0) };
+                let line = shape_search(&snapshot, color, window);
+                let shift = search_shift(&line, snapshot.head(), bounds.size.width);
+                let line_height = px(20.0);
+                let origin = point(bounds.origin.x - shift,
+                    bounds.origin.y + (bounds.size.height - line_height) / 2.0);
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let range = snapshot.selection();
+                    if focused && !range.is_empty() {
+                        let (x1, x2) = (line.x_for_index(range.start), line.x_for_index(range.end));
+                        window.paint_quad(fill(Bounds::new(point(origin.x+x1.min(x2),origin.y),
+                            size(x1.max(x2)-x1.min(x2),line_height)), palette.glow.alpha(0.32)));
+                    }
+                    let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                    if focused {
+                        if let Some(marked) = snapshot.marked_utf16() {
+                            let r = snapshot.from_utf16(marked);
+                            let (x1, x2) = (line.x_for_index(r.start), line.x_for_index(r.end));
+                            window.paint_quad(fill(Bounds::new(point(origin.x+x1.min(x2),origin.y+line_height-px(1.0)),
+                                size(x1.max(x2)-x1.min(x2),px(1.0))), palette.ink.alpha(1.0)));
+                        }
+                        let x = origin.x + line.x_for_index(snapshot.head());
+                        window.paint_quad(fill(Bounds::new(point(x, origin.y+px(2.0)),
+                            size(px(1.5), line_height-px(4.0))), palette.ink.alpha(1.0)));
+                    }
+                });
+            }).size_full());
+        div().mx(px(24.0)).mb(px(8.0)).h(px(36.0)).flex().flex_none().items_center()
+            .rounded(px(7.0)).bg(colors.well.alpha(1.0))
+            .child(field)
+            .when(!self.tools.apps.search.is_empty(), |row| row.child(
+                icon_button("apps-search-clear", "Clear search", Icon::Close, colors.muted)
+                    .tab_index(0)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.tools.apps.clear_search();
+                        this.focus_tool_input(window, cx);
+                        window.notify_text_input_changed(&this.search_focus);
+                        window.notify_text_selection_changed(&this.search_focus);
+                        cx.notify();
+                    })),
+            ))
+            .into_any_element()
+    }
+
+    fn search_index_at(&self, position: Point<Pixels>, window: &Window) -> usize {
+        let search = &self.tools.apps.search;
+        let Some(bounds) = self.tools.apps.search_bounds.get() else { return search.text().len(); };
+        let line = shape_search(search, Default::default(), window);
+        let shift = search_shift(&line, search.head(), bounds.size.width);
+        let mut index = line.closest_index_for_x(position.x - bounds.origin.x + shift).min(search.text().len());
+        while !search.text().is_char_boundary(index) { index -= 1; }
+        index
+    }
+
     fn apps_panel(&self, body: Div, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let state = &self.tools.apps;
-        let body = body.children(state.note.as_ref().map(|note| note_line(note, colors)));
+        let body = body.children(state.note.as_ref().map(|note| note_line(note, colors)))
+            .child(self.app_search_field(colors, cx));
         let Some(list) = &state.list else {
             return body.child(muted("Reading the list of apps", colors).px(px(24.0)));
         };
-        let filter = state.filter.to_lowercase();
-        let rows: Vec<usize> =
-            (0..list.len()).filter(|&ix| list[ix].name.to_lowercase().contains(&filter)).collect();
-        let largest = list.iter().filter_map(|app| app.size).max().unwrap_or(1).max(1);
-        let search = div()
-            .mx(px(24.0))
-            .mb(px(8.0))
-            .h(px(36.0))
-            .px(px(12.0))
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded(px(7.0))
-            .bg(colors.well.alpha(1.0))
-            .text_size(px(14.0))
-            .child(if state.filter.is_empty() {
-                div().text_color(colors.muted.alpha(1.0)).child("Type to search")
-            } else {
-                div().child(state.filter.clone())
-            });
+        let rows = state.rows.clone();
+        let largest = state.largest.max(1);
         let none = rows.is_empty();
         let palette = *colors;
-        body.child(search)
-            .when(none, |body| {
+        body.when(none, |body| {
                 body.child(
                     muted(
                         if list.is_empty() { "No apps that Strata can remove here." } else { "No app with that name." },
@@ -1196,8 +1482,8 @@ impl Strata {
                         icon_button("app-back", "Back to the list", Icon::Back, colors.ink)
                             .tab_index(0)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                window.focus(&this.focus.clone(), cx);
-                                this.leave_tool(cx)
+                                this.leave_tool(cx);
+                                this.focus_tool_input(window, cx);
                             })),
                     )
                     .child(self.app_icon(app, state.portrait.as_ref().or(small), PORTRAIT, colors))

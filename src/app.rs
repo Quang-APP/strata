@@ -2,6 +2,7 @@
 
 mod map;
 mod picks;
+mod search;
 mod side;
 mod tools;
 
@@ -126,6 +127,7 @@ struct Outcome {
 pub struct Strata {
     env: Option<Env>,
     focus: FocusHandle,
+    search_focus: FocusHandle,
     view: View,
     panel: Option<Panel>,
     /// What the panel shows while it slides out.
@@ -220,12 +222,14 @@ impl Strata {
             .detach();
         }
         let focus = cx.focus_handle();
+        let search_focus = cx.focus_handle().tab_index(0).tab_stop(true);
         window.focus(&focus, cx);
         window.set_window_title("Strata");
 
         let mut this = Strata {
             env,
             focus,
+            search_focus,
             view: View::Disk,
             panel: None,
             last_panel: Panel::InUse,
@@ -638,6 +642,7 @@ impl Strata {
         self.staged = on;
         if on {
             self.show(View::Vitals, cx);
+            self.focus_tool_input(window, cx);
         } else {
             self.night.target = f32::from(self.tools.settings.night.unwrap_or(self.night.target > 0.5));
         }
@@ -1097,22 +1102,25 @@ impl Strata {
                     View::Vitals => self.ending = None,
                     View::Tools => self.leave_tool(cx),
                 }
-                window.focus(&self.focus.clone(), cx);
+                self.focus_tool_input(window, cx);
                 return cx.notify();
             }
             _ => {}
         }
-        // A focused button handles its own keys.
-        if !self.focus.is_focused(window) || modifiers.control || modifiers.alt || modifiers.platform {
+        // A real text field receives printable input through GPUI's native
+        // input handler. It must get editing keys before global shortcuts.
+        if self.app_search_key(event, window, cx) {
             return;
         }
-        if self.view == View::Tools && self.type_filter(event, cx) {
+        // A focused button handles its own keys.
+        if !self.focus.is_focused(window) || modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
         match key {
             "1" | "2" | "3" | "4" => {
                 self.set_stage(false, window, cx);
                 self.show(View::ALL[key.as_bytes()[0] as usize - b'1' as usize], cx);
+                self.focus_tool_input(window, cx);
             }
             "n" => self.flip_night(cx),
             "f" if self.view == View::Vitals => self.set_stage(!self.staged, window, cx),
@@ -1181,7 +1189,10 @@ impl Strata {
                 .hover(move |style| style.bg(ink.alpha(0.14)))
                 .focus_visible(move |style| style.border_2().border_color(ink.alpha(0.6)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| this.show(view, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show(view, cx);
+                    this.focus_tool_input(window, cx);
+                }))
                 .child(label)
         };
         let own_buttons = draws_buttons(window);
@@ -2518,11 +2529,10 @@ impl Render for Strata {
         self.keep_flowing(window, cx);
         let own_frame = matches!(window.window_decorations(), Decorations::Client { .. });
         self.tools.scale = window.scale_factor();
-        self.panel_top = if draws_buttons(window) {
-            BAR + 6.0
-        } else {
-            26.0
-        };
+        // The transparent drag bar covers the first BAR pixels on every
+        // platform, even with server-side window decorations. Keep panel
+        // headers/controls below it so clicks cannot also start a window move.
+        self.panel_top = BAR + 6.0;
         if self.first_frame {
             self.first_frame = false;
             crate::start::trace("first frame drawn");

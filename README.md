@@ -13,8 +13,8 @@ Windows có thể cảnh báo. Muốn chạy thì bấm More info, rồi Run any
 **Linux** Zorin OS 18, Ubuntu 24.04 trở lên, hoặc bản x86-64 có glibc từ 2.39:
 
 ```sh
-tar xzf strata-0.2.5-linux-x86_64.tar.gz
-./strata-0.2.5/install.sh            # gỡ ra: ./strata-0.2.5/install.sh --remove
+tar xzf strata-0.2.6-linux-x86_64.tar.gz
+./strata-0.2.6/install.sh            # gỡ ra: ./strata-0.2.6/install.sh --remove
 ```
 
 Chỉ ghi vào `~/.local`, không cần sudo. Thiếu thư viện thì: `sudo apt install libxkbcommon-x11-0 libvulkan1`.
