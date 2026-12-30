@@ -213,9 +213,17 @@ fn sorts_clutter_into_layers() {
     assert_eq!(report.items.len(), 12, "{:#?}", report.items);
     let chrome = find(&report, &home.path(&format!("{chrome}/Cache"))).unwrap();
     assert_eq!(chrome.name, "Google Chrome");
+    // Recoverable cleanup and default selection are separate choices: known,
+    // rebuildable caches are preselected for review, but personal files never are.
     for item in &report.items {
-        if item.layer.fate() == Fate::Trash {
-            assert!(!item.selected, "{item:?}");
+        assert_eq!(item.layer.fate(), Fate::Trash, "{item:?}");
+        match item.layer {
+            Layer::AppCaches | Layer::Packages => {
+                assert!(item.selected, "{item:?}");
+                assert!(item.snapshot.is_some(), "{item:?}");
+            }
+            Layer::Downloads | Layer::Large => assert!(!item.selected, "{item:?}"),
+            layer => panic!("Unexpected fixture layer {layer:?}"),
         }
     }
 }
