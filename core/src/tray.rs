@@ -75,9 +75,7 @@ fn open_window() {
 
 /// "Quit" also turns the switch in Strata off, or the icon would be back at the next login.
 fn switch_off() {
-    let mut settings = Settings::load();
-    settings.tray = false;
-    let _ = settings.save();
+    let _ = Settings::update(|settings| {settings.tray=false;Ok(())});
     let _ = background::set(background::Job::Tray, false);
 }
 

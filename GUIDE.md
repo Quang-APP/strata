@@ -30,8 +30,8 @@ Windows có thể cảnh báo. Muốn chạy thì bấm More info, rồi Run any
 **Linux** Zorin OS 18, Ubuntu 24.04 trở lên, hoặc bản x86-64 có glibc từ 2.39:
 
 ```sh
-tar xzf strata-0.2.6-linux-x86_64.tar.gz
-./strata-0.2.6/install.sh            # gỡ ra: ./strata-0.2.6/install.sh --remove
+tar xzf strata-0.2.7-linux-x86_64.tar.gz
+./strata-0.2.7/install.sh            # gỡ ra: ./strata-0.2.7/install.sh --remove
 ```
 
 Chỉ ghi vào `~/.local`, không cần sudo. Thiếu thư viện thì: `sudo apt install libxkbcommon-x11-0 libvulkan1`.
@@ -115,7 +115,9 @@ Thêm cho các công cụ mới:
 ## App ghi gì vào máy
 
 Thư mục riêng (`~/.local/state/strata`, `%LOCALAPPDATA%\Strata`, `~/Library/Application Support/Strata`):
-cài đặt và lịch sử, dạng chữ thường. Khi bạn bật lịch: một timer systemd, một tác vụ Task Scheduler, hoặc một
+cài đặt và lịch sử, dạng chữ thường. Đổi giao diện ngày/đêm và kích thước panel được lưu vào thư mục người dùng,
+không phụ thuộc thư mục chạy app. Cập nhật bản cài đặt giữ các cài đặt; XDG_STATE_HOME rỗng hoặc tương đối
+sẽ dùng ~/.local/state/strata. Khi bạn bật lịch: một timer systemd, một tác vụ Task Scheduler, hoặc một
 LaunchAgent. Khi bạn bật icon: một mục khởi động cùng máy. Tắt đi là gỡ sạch. `strata --forget` xóa tất cả.
 App không kết nối mạng.
 

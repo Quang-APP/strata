@@ -57,7 +57,7 @@ fn shows_up_answers_and_leaves() {
     fs::create_dir_all(entry.parent().unwrap()).unwrap();
     fs::write(&entry, "[Desktop Entry]\n").unwrap();
     // Half of a disk free counts as nearly full here, so an alert is due if this one is fuller.
-    Settings { tray: true, below: Some(50), ..Settings::default() }.save().unwrap();
+    Settings::update(|settings| { settings.tray=true; settings.below=Some(50); Ok(()) }).unwrap();
     let home = strata_core::vitals::disk(&std::path::PathBuf::from(std::env::var("HOME").unwrap()));
     let low = home.free < home.total / 2;
 

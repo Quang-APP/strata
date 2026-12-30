@@ -230,9 +230,26 @@ impl Strata {
     }
 
     fn save_side(&mut self) {
-        self.tools.settings.panel = self.side.chosen.round() as u16;
-        self.tools.settings.processes = self.side.processes;
-        let _ = self.tools.settings.save();
+        let panel=self.side.chosen.round() as u16;
+        let processes=self.side.processes;
+        let before=self.tools.settings.clone();
+        match strata_core::state::Settings::update(|settings| {
+            if before.panel!=panel {settings.panel=panel;}
+            if before.processes!=processes {settings.processes=processes;}
+            Ok(())
+        }){
+            Ok(settings)=>{
+                self.side.chosen=settings.panel.into();
+                self.side.processes=settings.processes;
+                self.tools.settings=settings;
+                self.preference_error=None;
+            }
+            Err(error)=>{
+                self.side.chosen=before.panel.into();
+                self.side.processes=before.processes;
+                self.preference_error=Some(format!("Could not save panel preferences: {error}").into());
+            }
+        }
     }
 
     /// The edge of the panel, to pull it wider, narrower, in or out. A click opens and closes it.

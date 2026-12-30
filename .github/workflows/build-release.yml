@@ -17,7 +17,7 @@ jobs:
         run: |
           rustup update stable
           sudo apt-get update
-          sudo apt-get install -y build-essential clang pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan1 mesa-vulkan-drivers libssl-dev libfontconfig-dev libfreetype-dev lld dbus
+          sudo apt-get install -y build-essential clang pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan1 mesa-vulkan-drivers libssl-dev libfontconfig-dev libfreetype-dev lld dbus xvfb xauth xdotool imagemagick
       - name: Run core tests in isolated D-Bus session
         run: dbus-run-session -- cargo test --locked -p strata-core -j 2
       - name: Test search and uninstall UI state
@@ -46,6 +46,19 @@ jobs:
           cmp "dist/$package/strata" "$check/home/.local/bin/strata"
           test -f "$check/data/applications/strata.desktop"
           ! ldd "$check/home/.local/bin/strata" | grep -q 'not found'
+      - name: Verify native theme persistence and installer update
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          xvfb-run -a -s "-screen 0 1360x850x24" bash tools/verify-preferences.sh "dist/strata-$version" "$version" "dist/strata-preference-qa"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strata-native-preference-qa
+          path: dist/strata-preference-qa/
+          if-no-files-found: warn
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: strata-linux-installer

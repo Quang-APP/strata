@@ -136,6 +136,7 @@ pub struct Strata {
     pointer: Option<(f32, f32)>,
     hover: Option<usize>,
     confirming: bool,
+    preference_error: Option<SharedString>,
 
     disk: Disk,
     scan: Arc<scan::Progress>,
@@ -205,7 +206,10 @@ impl Strata {
         let disk = env
             .as_ref()
             .map_or_else(Disk::default, |env| vitals::disk(&env.home));
-        let settings = Settings::load();
+        let (settings,preference_error)=match Settings::load_checked(){
+            Ok(settings)=>(settings,None),
+            Err(error)=>(Settings::default(),Some(format!("Could not read preferences: {error}").into())),
+        };
         let night = settings.night;
         let side = Side::new(settings.panel.into(), settings.processes);
         if night.is_none() {
@@ -239,6 +243,7 @@ impl Strata {
             pointer: None,
             hover: None,
             confirming: false,
+            preference_error,
             disk,
             scan: Arc::default(),
             scanning: false,
@@ -695,10 +700,25 @@ impl Strata {
 
     fn flip_night(&mut self, cx: &mut Context<Self>) {
         let night = self.night.target < 0.5;
-        self.night.target = f32::from(night);
-        self.tools.settings.night = Some(night);
-        let _ = self.tools.settings.save();
+        match Settings::update(|settings|{settings.night=Some(night);Ok(())}){
+            Ok(settings)=>{
+                self.night.target=f32::from(night);
+                self.tools.settings=settings;
+                self.preference_error=None;
+            }
+            Err(error)=>self.preference_error=Some(format!("Could not save theme: {error}").into()),
+        }
         cx.notify();
+    }
+
+    fn preference_notice(&self,colors:&Palette,cx:&mut Context<Self>)->Option<Div>{
+        let note=self.preference_error.clone()?;
+        Some(div().absolute().bottom(px(18.0)).right(px(18.0)).w(px(360.0)).p(px(12.0)).rounded(px(8.0))
+            .bg(colors.paper.alpha(1.0)).shadow_lg().occlude()
+            .child(div().flex().items_center().gap(px(8.0))
+                .child(div().flex_1().min_w_0().text_size(px(13.0)).line_height(px(19.0)).child(note))
+                .child(quiet(button("dismiss-preference-error","OK"),colors).h(px(28.0))
+                    .on_click(cx.listener(|this,_,_,cx|{this.preference_error=None;cx.notify();})))))
     }
 
     // ---- Motion
@@ -2694,6 +2714,7 @@ impl Render for Strata {
             .when(self.view == View::Map, |root| root.children(self.map_sheet(height, &colors, cx)))
             .when(self.view == View::Vitals, |root|root.children(self.process_confirmation(height,&colors,cx)))
             .children(self.hold(cx))
+            .children(self.preference_notice(&colors,cx))
             .when(!staged, |root| root.children(self.resize_edges(window)))
             .when(own_frame && !staged, |root| {
                 root.child(

@@ -523,7 +523,13 @@ impl EntityInputHandler for Strata {
 impl Strata {
     pub(super) fn open_tools(&mut self, cx: &mut Context<Self>) {
         self.tools.history = state::history();
-        self.tools.settings = Settings::load();
+        match Settings::load_checked(){
+            Ok(settings)=>{
+                if let Some(night)=settings.night{self.night.target=f32::from(night);}
+                self.tools.settings=settings;
+            }
+            Err(error)=>self.preference_error=Some(format!("Could not read preferences: {error}").into()),
+        }
         cx.spawn(async move |this, cx| {
             let entries = cx.background_executor().spawn(async { startup::list() }).await;
             let _ = this.update(cx, |this, cx| {
@@ -946,29 +952,28 @@ impl Strata {
         let before = self.tools.settings.clone();
         let mut after = before.clone();
         change(&mut after);
-        let result = (|| {
-            if after.cleans_alone() && !before.cleans_alone() {
-                // The first week or month starts now.
+        let result=(||{
+            // Do not hold the preferences lock while native service setup
+            // may be waiting on the operating system. Persist only the fields
+            // this interaction changed, against the latest saved preferences.
+            let old=Settings::load_checked()?;
+            let mut desired=old.clone();
+            desired.apply_diff(&before,&after);
+            if desired.cleans_alone() && !old.cleans_alone() {
                 Clock { since: strata_core::scan::now(), ..Clock::load() }.save()?;
             }
-            if after.cleans_alone() != before.cleans_alone() {
-                background::set(Job::Tidy, after.cleans_alone())?;
-            }
-            if after.tray != before.tray {
-                background::set(Job::Tray, after.tray)?;
-            }
-            after.save()?;
-            if after.tray && !before.tray {
-                background::start_tray()?;
-            }
-            std::io::Result::Ok(())
+            if desired.cleans_alone()!=old.cleans_alone(){background::set(Job::Tidy,desired.cleans_alone())?;}
+            if desired.tray!=old.tray{background::set(Job::Tray,desired.tray)?;}
+            Settings::update(|current|{current.apply_diff(&before,&after);Ok(())})
         })();
-        self.tools.autopilot_note = match result {
-            Ok(()) => {
-                self.tools.settings = after;
-                None
+        self.tools.autopilot_note=match result{
+            Ok(saved)=>{
+                let start_tray=saved.tray&&!before.tray;
+                self.tools.settings=saved;
+                if start_tray {background::start_tray().err().and_then(|e|Note::new(false,format!("Preference saved, but the tray could not start: {e}.")))}
+                else{None}
             }
-            Err(error) => Note::new(false, format!("That didn't work. {error}.")),
+            Err(error)=>Note::new(false,format!("Could not save preferences. {error}.")),
         };
         cx.notify();
     }

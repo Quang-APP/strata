@@ -5,27 +5,29 @@
 use std::{
     collections::BTreeMap,
     fs, io,
+    ffi::OsString,
     io::Write as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64,Ordering},
 };
 
-/// Strata's own folder, made when something is first saved.
+/// Strata's own folder, made when something is first saved. The XDG spec
+/// requires an absolute path: an empty/relative environment value must not
+/// silently put preferences beside the executable or inside the working dir.
 pub fn folder() -> Option<PathBuf> {
-    if let Some(folder) = std::env::var_os("STRATA_STATE") {
-        return Some(folder.into());
+    resolve_folder(|name|std::env::var_os(name))
+}
+
+fn resolve_folder(mut env: impl FnMut(&str)->Option<OsString>)->Option<PathBuf>{
+    let mut absolute=|name:&str| env(name).map(PathBuf::from).filter(|p|p.is_absolute());
+    if let Some(folder)=absolute("STRATA_STATE") {return Some(folder)}
+    if cfg!(windows){
+        return absolute("LOCALAPPDATA").or_else(||absolute("USERPROFILE").map(|p|p.join("AppData/Local"))).map(|p|p.join("Strata"));
     }
-    if cfg!(windows) {
-        return Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Strata"));
-    }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    if cfg!(target_os = "macos") {
-        return Some(home.join("Library/Application Support/Strata"));
-    }
-    Some(
-        std::env::var_os("XDG_STATE_HOME")
-            .map_or_else(|| home.join(".local/state"), PathBuf::from)
-            .join("strata"),
-    )
+    if !cfg!(target_os="macos"){if let Some(xdg)=absolute("XDG_STATE_HOME"){return Some(xdg.join("strata"));}}
+    let home=absolute("HOME")?;
+    if cfg!(target_os="macos"){return Some(home.join("Library/Application Support/Strata"))}
+    Some(home.join(".local/state/strata"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,19 +74,56 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        let Some(folder) = folder() else {
-            return Self::default();
-        };
-        let mut settings = Self::parse(&fs::read_to_string(folder.join("settings")).unwrap_or_default());
-        if settings.night.is_none() {
-            // Where 0.1 kept it.
-            settings.night = match fs::read_to_string(folder.join("sky")).unwrap_or_default().trim() {
-                "night" => Some(true),
-                "day" => Some(false),
-                _ => None,
+        Self::load_checked().unwrap_or_default()
+    }
+
+    pub fn load_checked()->io::Result<Self>{
+        let folder=folder().ok_or_else(||io::Error::other("No absolute user state directory"))?;
+        Self::load_from(&folder)
+    }
+
+    fn load_from(folder:&Path)->io::Result<Self>{
+        fn read_optional(path:&Path)->io::Result<Option<String>>{
+            match fs::read_to_string(path){
+                Ok(text)=>Ok(Some(text)),
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+                Err(e)=>Err(e),
+            }
+        }
+        let saved=read_optional(&folder.join("settings"))?.unwrap_or_default();
+        let mut settings=Self::parse(&saved);
+        // Only migrate the old sky file when the new file has no sky key.
+        // An explicit "auto" must never revive an obsolete day/night override.
+        if !saved.lines().any(|line|line.split_once('=').is_some_and(|(key,_)|key.trim()=="sky")){
+            settings.night=match read_optional(&folder.join("sky"))?.as_deref().map(str::trim){
+                Some("night")=>Some(true),Some("day")=>Some(false),_=>None,
             };
         }
-        settings
+        Ok(settings)
+    }
+
+    /// Serialize read/modify/write across desktop and tray processes. Mutate
+    /// only the intended preference, never overwrite a stale full snapshot.
+    pub fn update(change:impl FnOnce(&mut Self)->io::Result<()>)->io::Result<Self>{
+        let folder=folder().ok_or_else(||io::Error::other("No absolute user state directory"))?;
+        Self::update_at(&folder,change)
+    }
+
+    fn update_at(folder:&Path,change:impl FnOnce(&mut Self)->io::Result<()>)->io::Result<Self>{
+        fs::create_dir_all(folder)?;
+        let lock=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(folder.join("settings.lock"))?;
+        lock.lock()?;
+        let mut settings=Self::load_from(folder)?;
+        change(&mut settings)?;
+        save_at(folder,"settings",&settings.write())?;
+        // Closing the lock handle releases the platform file lock.
+        Ok(settings)
+    }
+
+    /// Merge only the controls that changed in a UI transaction.
+    pub fn apply_diff(&mut self,before:&Self,after:&Self){
+        macro_rules! changed {($($field:ident),*)=>{$(if before.$field!=after.$field {self.$field=after.$field;})*}}
+        changed!(night,every,below,old_trash,idle_builds,tray,alerts,panel,processes);
     }
 
     /// Unknown lines and values are left out, so a damaged file means the defaults.
@@ -96,6 +135,7 @@ impl Settings {
             match key.trim() {
                 "sky" if value == "night" => settings.night = Some(true),
                 "sky" if value == "day" => settings.night = Some(false),
+                "sky" if value == "auto" => settings.night = None,
                 "clean-every" if value == "week" => settings.every = Some(Every::Week),
                 "clean-every" if value == "month" => settings.every = Some(Every::Month),
                 "clean-below" => {
@@ -116,9 +156,7 @@ impl Settings {
     pub fn write(&self) -> String {
         let flag = |on: bool| if on { "on" } else { "off" };
         let mut text = String::new();
-        if let Some(night) = self.night {
-            text += if night { "sky=night\n" } else { "sky=day\n" };
-        }
+        text += match self.night{Some(true)=>"sky=night\n",Some(false)=>"sky=day\n",None=>"sky=auto\n"};
         match self.every {
             Some(Every::Week) => text += "clean-every=week\n",
             Some(Every::Month) => text += "clean-every=month\n",
@@ -139,25 +177,43 @@ impl Settings {
         text
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        save("settings", &self.write())
-    }
-
     /// Whether anything is to be cleaned without being asked each time.
     pub fn cleans_alone(&self) -> bool {
         self.every.is_some() || self.below.is_some()
     }
 }
 
-/// Replaces a file of Strata's own in one step, so a crash can't leave half of it.
+/// Replaces a file of Strata's own in one step; flush data before publishing.
 pub fn save(name: &str, text: &str) -> io::Result<()> {
-    let folder = folder().ok_or_else(|| io::Error::other("There is no home folder"))?;
-    fs::create_dir_all(&folder)?;
-    let draft = folder.join(format!("{name}.{}.new", std::process::id()));
-    fs::write(&draft, text)?;
-    fs::rename(&draft, folder.join(name)).inspect_err(|_| {
-        let _ = fs::remove_file(&draft);
-    })
+    let folder=folder().ok_or_else(||io::Error::other("No absolute user state directory"))?;
+    save_at(&folder,name,text)
+}
+
+fn save_at(folder:&Path,name:&str,text:&str)->io::Result<()>{
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    fs::create_dir_all(folder)?;
+    // create_new avoids trampling a stale draft or another writer.
+    let (draft,mut file)=loop{
+        let id=NEXT.fetch_add(1,Ordering::Relaxed);
+        let draft=folder.join(format!("{name}.{}.{id}.new",std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&draft){
+            Ok(file)=>break (draft,file),
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,
+            Err(e)=>return Err(e),
+        }
+    };
+    let result=(||{
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&draft,folder.join(name))?;
+        // Directory sync keeps a committed rename durable on Unix.
+        #[cfg(unix)]
+        fs::File::open(folder)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err(){let _=fs::remove_file(&draft);}
+    result
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -270,7 +326,7 @@ pub fn forget() -> Vec<io::Error> {
     let mut errors: Vec<io::Error> =
         [Job::Tidy, Job::Tray].into_iter().filter_map(|job| set(job, false).err()).collect();
     if let Some(folder) = folder() {
-        for name in ["settings", "sky", "clock", "history", "scheduled", "tray.lock"] {
+        for name in ["settings", "settings.lock", "sky", "clock", "history", "scheduled", "tray.lock"] {
             match fs::remove_file(folder.join(name)) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => errors.push(error),
                 _ => {}
@@ -285,6 +341,88 @@ pub fn forget() -> Vec<io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture{
+        fn new()->Self{
+            static NEXT:AtomicU64=AtomicU64::new(0);
+            let path=std::env::temp_dir().join(format!("strata-prefs-test-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn empty_relative_xdg_and_override_never_follow_working_directory(){
+        for invalid in ["","relative","./relative"]{
+            let f=resolve_folder(|name|match name{
+                "HOME"=>Some("/test/home".into()),
+                "XDG_STATE_HOME"|"STRATA_STATE"=>Some(invalid.into()),
+                _=>None,
+            });
+            assert_eq!(f,Some(PathBuf::from("/test/home/.local/state/strata")));
+        }
+        assert_eq!(resolve_folder(|name|match name{"XDG_STATE_HOME"=>Some("/test/state".into()),_=>None}),Some(PathBuf::from("/test/state/strata")));
+        assert_eq!(resolve_folder(|name|match name{"STRATA_STATE"=>Some("/test/override".into()),"XDG_STATE_HOME"=>Some("/test/state".into()),_=>None}),Some(PathBuf::from("/test/override")));
+        assert!(resolve_folder(|_|Some("relative".into())).is_none());
+    }
+
+    #[test]
+    fn changing_distinct_preferences_concurrently_keeps_both(){
+        let f=Fixture::new();
+        let (started,ready)=std::sync::mpsc::channel();
+        std::thread::scope(|scope|{
+            let path=&f.0;
+            let first=scope.spawn(move||Settings::update_at(path,|s|{
+                s.night=Some(true);
+                started.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                Ok(())
+            }).unwrap());
+            ready.recv().unwrap();
+            let second=scope.spawn(||Settings::update_at(&f.0,|s|{
+                s.panel=512;s.processes=false;Ok(())
+            }).unwrap());
+            first.join().unwrap();second.join().unwrap();
+        });
+        let s=Settings::load_from(&f.0).unwrap();
+        assert_eq!(s.night,Some(true));assert_eq!(s.panel,512);assert!(!s.processes);
+        assert!(!fs::read_dir(&f.0).unwrap().flatten().any(|e|e.file_name().to_string_lossy().ends_with(".new")));
+    }
+
+    #[test]
+    fn applying_only_changed_settings_never_reverts_newer_theme(){
+        let before=Settings::default();
+        let after=Settings{panel:512,..before.clone()};
+        let mut current=Settings{night:Some(true),tray:true,..before.clone()};
+        current.apply_diff(&before,&after);
+        assert_eq!(current.night,Some(true));
+        assert!(current.tray);
+        assert_eq!(current.panel,512);
+    }
+
+    #[test]
+    fn explicit_auto_does_not_resurrect_legacy_sky(){
+        let f=Fixture::new();
+        fs::write(f.0.join("sky"),"night").unwrap();
+        assert_eq!(Settings::load_from(&f.0).unwrap().night,Some(true));
+        Settings::update_at(&f.0,|s|{s.night=None;Ok(())}).unwrap();
+        assert_eq!(Settings::load_from(&f.0).unwrap().night,None);
+        assert!(fs::read_to_string(f.0.join("settings")).unwrap().contains("sky=auto"));
+    }
+
+    #[test]
+    fn unreadable_preferences_are_not_silently_replaced(){
+        let f=Fixture::new();
+        let file=f.0.join("settings");
+        let original=[0xff,0xfe,0x01];
+        fs::write(&file,original).unwrap();
+        assert!(Settings::load_from(&f.0).is_err());
+        assert!(Settings::update_at(&f.0,|s|{s.night=Some(true);Ok(())}).is_err());
+        assert_eq!(fs::read(file).unwrap(),original);
+    }
 
     #[test]
     fn settings_survive_a_round_trip() {
