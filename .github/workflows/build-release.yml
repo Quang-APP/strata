@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-          xvfb-run -a -s "-screen 0 1360x850x24" bash tools/verify-preferences.sh "dist/strata-$version" "$version" "dist/strata-preference-qa"
+          xvfb-run -a -s "-noreset -screen 0 1360x850x24" bash tools/verify-preferences.sh "dist/strata-$version" "$version" "dist/strata-preference-qa"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -10,11 +10,11 @@ New-Item -ItemType Directory -Force -Path $Evidence | Out-Null
 $fixture = Join-Path $env:RUNNER_TEMP ("strata-installer-qa-" + [Guid]::NewGuid().ToString('N'))
 $install = Join-Path $fixture 'installed'
 $state = Join-Path $fixture 'state'
-$home = Join-Path $fixture 'home'
+$fixtureHome = Join-Path $fixture 'home'
 $cwdA = Join-Path $fixture 'cwd-a'
 $cwdB = Join-Path $fixture 'cwd-b'
-New-Item -ItemType Directory -Force -Path $state,$home,$cwdA,$cwdB,(Join-Path $home 'Downloads') | Out-Null
-$env:STRATA_HOME = $home
+New-Item -ItemType Directory -Force -Path $state,$fixtureHome,$cwdA,$cwdB,(Join-Path $fixtureHome 'Downloads') | Out-Null
+$env:STRATA_HOME = $fixtureHome
 $env:STRATA_STATE = $state
 $env:STRATA_TRACE = '1'
 Remove-Item Env:GPUI_HEADLESS -ErrorAction SilentlyContinue
