@@ -97,7 +97,7 @@ pub struct Sampler {
     pub cpu_name: String,
     base_mhz: u32,
     cpu_before: Vec<(u64, u64)>,
-    process_before: HashMap<usize, u64>,
+    process_before: HashMap<(usize,u64), u64>,
     sampled_at: Option<Instant>,
     counters: Option<Counters>,
     flow: flow::Meter,
@@ -306,7 +306,9 @@ impl Sampler {
 
         let mut before = std::mem::take(&mut self.process_before);
         let mut after = HashMap::with_capacity(before.len());
-        let mut groups: HashMap<String, Process> = HashMap::new();
+        // Names are display labels, not executable identity. Until Windows
+        // grouping has a verified identity/scope, keep each reviewed PID separate.
+        let mut processes=Vec::new();
         let capacity = (elapsed * 1e7 * cores.max(1) as f64).max(1.0);
         let mut at = self.buffer.as_ptr().cast::<u8>();
         loop {
@@ -327,31 +329,16 @@ impl Sampler {
             // Process 0 stands for idle time.
             if info.pid != 0 {
                 let ticks = (info.user + info.kernel).max(0) as u64;
-                let spent = before
-                    .remove(&info.pid)
-                    .map_or(0, |earlier| ticks.saturating_sub(earlier));
-                after.insert(info.pid, ticks);
+                let key=(info.pid,info.created as u64);
+                let spent=before.remove(&key).map_or(0,|earlier|ticks.saturating_sub(earlier));
+                after.insert(key,ticks);
                 let name = tidy_process_name(&name);
-                let group = groups.entry(name.clone()).or_insert_with(|| Process {
-                    identity: None,
-                    name,
-                    count: 0,
-                    members: Vec::new(),
-                    cpu: 0.0,
-                    memory: 0,
+                processes.push(Process{
+                    identity:None,name,count:1,
+                    members:vec![Member{pid:info.pid as u32,started:info.created as u64}],
+                    memory:match info.private_working_set{0=>info.working_set as u64,private=>private as u64},
+                    cpu:if elapsed>0.0{(spent as f64/capacity) as f32}else{0.0},
                 });
-                group.count += 1;
-                group.members.push(Member {
-                    pid: info.pid as u32,
-                    started: info.created as u64,
-                });
-                group.memory += match info.private_working_set {
-                    0 => info.working_set as u64,
-                    private => private as u64,
-                };
-                if elapsed > 0.0 {
-                    group.cpu += (spent as f64 / capacity) as f32;
-                }
             }
             if info.next == 0 {
                 break;
@@ -361,7 +348,7 @@ impl Sampler {
         }
         self.process_before = after;
         let count = self.process_before.len();
-        (groups.into_values().collect(), count)
+        (processes, count)
     }
 }
 

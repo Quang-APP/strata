@@ -90,6 +90,7 @@ fn switches_startup_apps() {
 fn ends_the_right_process() {
     let mut child =
         Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+    let mut sibling=Command::new("ping").args(["-n","60","127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let find = || {
         Sampler::new()
@@ -98,9 +99,11 @@ fn ends_the_right_process() {
             .into_iter()
             .find(|process| process.members.iter().any(|member| member.pid == child.id()))
     };
-    let mut process = find().unwrap();
-    // Other tests may run one too.
-    process.members.retain(|member| member.pid == child.id());
+    let process = find().unwrap();
+    // Two equal executable names are never grouped into one destructive action.
+    assert_eq!(process.members.len(),1);
+    assert_eq!(process.members[0].pid,child.id());
+    assert_ne!(process.members[0].pid,sibling.id());
     assert_eq!(end::refusal(&process), None);
     assert!(end::end(&process, false).unwrap_err().contains("no window"));
 
@@ -117,6 +120,9 @@ fn ends_the_right_process() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(end::still_running(&process), 0);
+    assert!(sibling.try_wait().unwrap().is_none(),"same-name sibling survived");
+    sibling.kill().unwrap();
+    let _=sibling.wait();
 
     let me = Sampler::new().sample().processes.into_iter().find(|process| {
         process.members.iter().any(|member| member.pid == std::process::id())
@@ -136,9 +142,8 @@ fn registers_jobs_and_takes_them_away() {
     background::set(Job::Tray, false).unwrap();
     assert!(run.get_string("Strata").is_err());
 
-    background::set(Job::Tidy, true).unwrap();
-    background::refresh(Job::Tidy).unwrap();
-    // Once only: Wine says that any task exists.
-    background::set(Job::Tidy, false).unwrap();
+    // Scheduled cleanup is unavailable on Windows. Task-action ownership
+    // parsing is tested without creating an unrelated scheduled cleanup.
+    assert!(!strata_core::autopilot::supports_scheduling());
     let _ = std::fs::remove_dir_all(&state);
 }

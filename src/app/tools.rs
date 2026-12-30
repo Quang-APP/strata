@@ -351,7 +351,7 @@ impl Tools {
         Contents {
             levers: self.startup.iter().flatten().map(|entry| entry.on).collect(),
             minutes: super::minutes_today(),
-            autopilot: self.settings.cleans_alone(),
+            autopilot: autopilot::supports_scheduling()&&self.settings.cleans_alone(),
             cores: self
                 .history
                 .iter()
@@ -394,6 +394,7 @@ impl Tools {
                 Some(list) => format!("{} of {} on", list.iter().filter(|entry| entry.on).count(), list.len()),
                 None => "Starts at login".into(),
             },
+            Tool::Autopilot if !autopilot::supports_scheduling() => "Manual cleanup".into(),
             Tool::Autopilot => match (self.settings.every, self.settings.below) {
                 (Some(Every::Week), _) => "Cleans every week".into(),
                 (Some(Every::Month), _) => "Cleans every month".into(),
@@ -959,10 +960,10 @@ impl Strata {
             let old=Settings::load_checked()?;
             let mut desired=old.clone();
             desired.apply_diff(&before,&after);
-            if desired.cleans_alone() && !old.cleans_alone() {
+            if autopilot::supports_scheduling() && desired.cleans_alone() && !old.cleans_alone() {
                 Clock { since: strata_core::scan::now(), ..Clock::load() }.save()?;
             }
-            if desired.cleans_alone()!=old.cleans_alone(){background::set(Job::Tidy,desired.cleans_alone())?;}
+            if autopilot::supports_scheduling() && desired.cleans_alone()!=old.cleans_alone(){background::set(Job::Tidy,desired.cleans_alone())?;}
             if desired.tray!=old.tray{background::set(Job::Tray,desired.tray)?;}
             Settings::update(|current|{current.apply_diff(&before,&after);Ok(())})
         })();
@@ -1761,6 +1762,7 @@ impl Strata {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
+                .when(autopilot::supports_scheduling(), |panel| panel
                 .child(title("Clean on a schedule"))
                 .child(choices(every))
                 .child(title("Clean when the disk is nearly full"))
@@ -1773,6 +1775,9 @@ impl Strata {
                     muted("Idle build output: manual review only", colors).px(px(24.0)).pb(px(12.0)),
                 )
                 .child(muted(about, colors).px(px(24.0)).pt(px(8.0)).pb(px(14.0)))
+                )
+                .when(!autopilot::supports_scheduling(),|panel|panel.child(
+                    muted("Scheduled cleanup is unavailable on this platform. Review files manually; tray alerts still work.",colors).px(px(24.0)).pb(px(14.0))))
                 .child(div().mx(px(24.0)).mb(px(10.0)).h(px(1.0)).flex_none().bg(ink.alpha(0.12)))
                 .child(
                     row("tray", if cfg!(target_os = "macos") { "Menu bar icon" } else { "Tray icon" }, "CPU and memory at a glance, from login on", settings.tray)
@@ -1991,7 +1996,7 @@ fn choice(
 
 /// At launch: puts jobs right that point to where Strata was before, and the icon back up.
 pub fn look_after_jobs(settings: &Settings) {
-    if settings.cleans_alone() {
+    if autopilot::supports_scheduling() && settings.cleans_alone() {
         let _ = background::refresh(Job::Tidy);
     }
     if settings.tray {

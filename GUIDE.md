@@ -24,14 +24,15 @@ nước ngầm là RAM, magma là GPU, mưa là dữ liệu đang tải về.
 
 ## Cài đặt
 
-**Windows** 10 (1903 trở lên) hoặc 11, 64-bit: giải nén rồi mở `strata.exe`. App chưa có chữ ký số nên
-Windows có thể cảnh báo. Muốn chạy thì bấm More info, rồi Run anyway.
+**Windows** 10 (1903 trở lên) hoặc 11, x64: tải `strata-0.2.8-windows-x86_64-setup.exe` từ Releases và chạy bộ cài. App cài vào thư mục Programs của người dùng trong LocalAppData, tạo mục Start Menu và mục gỡ trong Settings → Apps, không cần quyền admin. Cài bản mới đè lên giữ nguyên cài đặt và lịch sử; gỡ app cũng giữ các dữ liệu này, chỉ tắt tác vụ nền của bản cài này. Đóng Strata và biểu tượng khay trước khi cập nhật nếu bộ cài yêu cầu. App chưa có chữ ký Authenticode; Windows có thể cảnh báo. Chỉ chạy bản tải từ release chính thức và đối chiếu SHA256SUMS.txt.
+
+Trên Windows, dọn ổ đĩa thủ công dùng Recycle Bin nếu có thể và giữ lại mục không kiểm tra được. Vitals hiển thị từng PID riêng, bộ nhớ working set riêng khi hệ điều hành cung cấp, không gộp và kết thúc các app chỉ vì giống tên. Scheduled cleanup chưa bật do chưa xác minh an toàn file đang dùng; biểu tượng khay và cảnh báo vẫn hoạt động.
 
 **Linux** Zorin OS 18, Ubuntu 24.04 trở lên, hoặc bản x86-64 có glibc từ 2.39:
 
 ```sh
-tar xzf strata-0.2.7-linux-x86_64.tar.gz
-./strata-0.2.7/install.sh            # gỡ ra: ./strata-0.2.7/install.sh --remove
+tar xzf strata-0.2.8-linux-x86_64.tar.gz
+./strata-0.2.8/install.sh            # gỡ ra: ./strata-0.2.8/install.sh --remove
 ```
 
 Chỉ ghi vào `~/.local`, không cần sudo. Thiếu thư viện thì: `sudo apt install libxkbcommon-x11-0 libvulkan1`.

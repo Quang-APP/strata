@@ -36,6 +36,16 @@ fn main() {
             }
             return;
         }
+        // The Windows installer removes only background registrations owned
+        // by this executable. It deliberately preserves user preferences/history.
+        #[cfg(windows)]
+        Some("--prepare-uninstall") => {
+            if let Err(error)=strata_core::state::prepare_windows_uninstall(){
+                start::report(&format!("strata: {error}"));
+                std::process::exit(1);
+            }
+            return;
+        }
         // Before uninstalling: takes the schedule, the icon and the settings away.
         Some("--forget") => {
             for error in strata_core::state::forget() {

@@ -83,6 +83,8 @@ pub fn review_refusal(process: &Process) -> Option<&'static str> {
     if NEEDED.iter().any(|name| name.eq_ignore_ascii_case(&process.name)) {
         return Some("The desktop needs it");
     }
+    #[cfg(windows)]
+    if process.members.len()!=1{return Some("Review one Windows process at a time");}
     #[cfg(target_os="linux")]
     if process.identity.is_none(){return Some("Its executable identity cannot be verified");}
     #[cfg(target_os="linux")]

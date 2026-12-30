@@ -42,6 +42,13 @@ pub fn set(job: Job, on: bool) -> io::Result<()> {
     }
 }
 
+/// Uninstaller helper: remove only registrations proven to belong to this
+/// Windows installation, returning whether a registration was removed.
+#[cfg(windows)]
+pub fn stop_owned_windows_job(job:Job)->io::Result<bool>{
+    platform::remove_owned(job)
+}
+
 /// Registers a job again if Strata was moved since.
 pub fn refresh(job: Job) -> io::Result<()> {
     let program = std::env::current_exe()?;

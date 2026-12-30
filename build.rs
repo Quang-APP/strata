@@ -12,7 +12,7 @@ fn main() {
     let link = |option: &str| println!("cargo::rustc-link-arg-bins={option}");
     match var("CARGO_CFG_TARGET_OS").as_str() {
         "windows" => {
-            embed_resources(&root, gnu);
+            embed_resources(&root, gnu, release);
             if release && gnu {
                 link("-fuse-ld=lld");
                 link("-Wl,--icf=all,--gc-sections,-O2,--no-seh,--no-insert-timestamp");
@@ -33,7 +33,7 @@ fn main() {
     }
 }
 
-fn embed_resources(root: &std::path::Path, gnu: bool) {
+fn embed_resources(root: &std::path::Path, gnu: bool, release: bool) {
     let folder = root.join("packaging/windows");
     println!("cargo::rerun-if-changed={}", folder.display());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -58,6 +58,7 @@ fn embed_resources(root: &std::path::Path, gnu: bool) {
         Ok(status) if status.success() => {
             println!("cargo::rustc-link-arg-bins={}", object.display())
         }
+        _ if release => panic!("Windows release requires the native resource compiler (STRATA_RC or rc.exe/windres)"),
         _ => println!("cargo::warning=No resource compiler: the app gets no icon and no manifest"),
     }
 }

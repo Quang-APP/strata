@@ -2305,10 +2305,7 @@ impl Strata {
                             .text_size(px(13.5))
                             .text_color(colors.muted.alpha(1.0))
                             .child(match sample {
-                                Some(sample) => format!(
-                                    "{} running, verified app groups",
-                                    format::count(sample.process_count as u64)
-                                ),
+                                Some(sample) => format!("{} running, {}",format::count(sample.process_count as u64),if cfg!(windows){"individual processes"}else if cfg!(target_os="linux"){"verified app groups"}else{"grouped by app"}),
                                 None => "Taking the first reading".into(),
                             }),
                     )
@@ -2320,14 +2317,15 @@ impl Strata {
                             .rounded(px(7.0))
                             .bg(colors.well.alpha(1.0))
                             .child(choice("sort-cpu", "CPU", SortBy::Cpu, cx))
-                            .child(choice("sort-memory", "Memory · RSS", SortBy::Memory, cx)),
+                            .child(choice("sort-memory", if cfg!(target_os="linux") {"Memory · RSS"}else{"Memory"}, SortBy::Memory, cx)),
                     )
-                    .when(self.sort==SortBy::Memory, |p| p.child(
+                    .when(self.sort==SortBy::Memory && cfg!(target_os="linux"), |p| p.child(
                         div().h(px(44.0)).flex().flex_col().gap(px(3.0)).pb(px(8.0)).text_size(px(12.0))
                             .child(div().text_color(colors.muted.alpha(1.0)).child("RSS may count shared memory twice."))
                             .child(div().min_w_0().truncate().child(self.memory_detail.as_ref().map_or_else(
                                 ||"Select a process to measure PSS.".into(),
-                                |(process,detail)|format!("{detail} · {}",process.name)))))) ,
+                                |(process,detail)|format!("{detail} · {}",process.name))))))
+                    .when(self.sort==SortBy::Memory && cfg!(windows),|p|p.child(div().text_size(px(12.0)).pb(px(8.0)).text_color(colors.muted.alpha(1.0)).child("Private working set when available."))) ,
             )
             .child(self.listed("processes-bar", 0, list, colors, cx))
     }
@@ -2468,7 +2466,7 @@ impl Strata {
             .child(div().font_family(DISPLAY).text_size(px(28.0)).line_height(px(34.0)).child("End process?"))
             .child(div().pt(px(8.0)).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(process.name.clone()))
             .child(div().id("end-review").max_h(px(160.0)).overflow_y_scroll().pt(px(10.0)).pb(px(8.0))
-                .child(div().text_size(px(12.0)).text_color(colors.muted.alpha(1.0)).child("Executable"))
+                .child(div().text_size(px(12.0)).text_color(colors.muted.alpha(1.0)).child(if cfg!(target_os="linux"){"Executable"}else{"Process name"}))
                 .child(div().text_size(px(13.0)).line_height(px(19.0)).child(executable))
                 .child(div().pt(px(8.0)).text_size(px(12.0)).text_color(colors.muted.alpha(1.0)).child(format!("Reviewed PIDs ({})",process.members.len())))
                 .child(div().text_size(px(13.0)).line_height(px(19.0)).child(pids)))

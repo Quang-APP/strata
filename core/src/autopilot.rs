@@ -128,7 +128,11 @@ fn open_files()->std::io::Result<HashSet<PathBuf>> {
 }
 
 /// Cleans if it is due. Returns what went into the history.
+/// Scheduled deletion requires a reliable open-file and mmap safety check.
+pub const fn supports_scheduling()->bool{cfg!(target_os="linux")}
+
 pub fn tidy() -> Option<Entry> {
+    if !supports_scheduling(){return None;}
     let settings = Settings::load();
     let env = Env::detect()?;
     let clock = Clock::load();

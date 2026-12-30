@@ -319,6 +319,31 @@ pub fn history() -> Vec<Entry> {
     entries
 }
 
+/// Installer uninstall: preserve user settings/history and disable only
+/// background registrations belonging to this installed executable.
+#[cfg(windows)]
+pub fn prepare_windows_uninstall()->io::Result<()>{
+    use crate::background::{self,Job};
+    let scheduled=background::stop_owned_windows_job(Job::Tidy);
+    let tray=background::stop_owned_windows_job(Job::Tray);
+    let stop_tidy=scheduled.as_ref().is_ok_and(|removed|*removed);
+    let stop_tray=tray.as_ref().is_ok_and(|removed|*removed);
+    if stop_tidy||stop_tray{
+        Settings::update(|current|{
+            if stop_tray{current.tray=false;}
+            if stop_tidy{current.every=None;current.below=None;}
+            Ok(())
+        })?;
+    }
+    // The tray watches the persisted flag and exits on its own. Never force
+    // a process termination or touch a different user's running process.
+    let wait=std::time::Instant::now();
+    while stop_tray&&crate::tray::is_running()&&wait.elapsed()<std::time::Duration::from_secs(5){
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    scheduled.and(tray).map(drop)
+}
+
 /// Takes away everything Strata keeps on this computer besides the program itself. A running tray
 /// icon notices and leaves. Returns what went wrong.
 pub fn forget() -> Vec<io::Error> {

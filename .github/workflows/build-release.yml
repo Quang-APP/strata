@@ -67,15 +67,83 @@ jobs:
           retention-days: 30
 
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Rust
-        run: rustup update stable
-      - name: Check Windows compilation
-        run: cargo check --locked --workspace -j 2
+      - name: Set up native x64 compiler and Inno Setup
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup update stable
+          if ($LASTEXITCODE -ne 0) { throw 'Rust setup failed' }
+          rustup target add x86_64-pc-windows-msvc --toolchain stable
+          if ($LASTEXITCODE -ne 0) { throw 'Windows x64 target setup failed' }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $resource = Get-ChildItem -Path $sdk -Directory |
+            Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\rc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $resource) { throw 'Native Windows SDK resource compiler not found' }
+          "STRATA_RC=$resource" >> $env:GITHUB_ENV
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $locations = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 7\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 7\ISCC.exe')
+          )
+          $compiler = $locations | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $compiler -and $iscc) { $compiler = $iscc.Source }
+          if (-not $compiler) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+            $compiler = $locations | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $compiler) { throw 'Inno Setup compiler not found' }
+          "STRATA_ISCC=$compiler" >> $env:GITHUB_ENV
+      - name: Run Windows core tests against throwaway fixture files and registry entries
+        run: |
+          cargo +stable test --locked -p strata-core --target x86_64-pc-windows-msvc -j 2 -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows core tests failed' }
+      - name: Build optimized native Windows app and Setup EXE
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo +stable build --release --locked --target x86_64-pc-windows-msvc -j 2
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows release build failed' }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw 'Could not determine Strata version' }
+          $stage = Join-Path $PWD 'dist\windows-stage'
+          $output = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $stage,(Join-Path $stage 'fonts') | Out-Null
+          Copy-Item 'target\x86_64-pc-windows-msvc\release\strata.exe' (Join-Path $stage 'strata.exe')
+          Copy-Item LICENSE,README.md -Destination $stage
+          Copy-Item 'assets\fonts\*OFL.txt' (Join-Path $stage 'fonts')
+          if ((Get-Item (Join-Path $stage 'strata.exe')).VersionInfo.ProductVersion -ne $version) { throw 'Windows embedded version resources are missing or stale' }
+          & $env:STRATA_ISCC "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$output" 'packaging\windows\strata.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Setup compilation failed' }
+          $setup = Join-Path $output "strata-$version-windows-x86_64-setup.exe"
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Setup EXE not produced' }
+          & './tools/verify-windows-installer.ps1' -Installer $setup -Version $version -Evidence 'dist/windows-installer-qa'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strata-native-windows-qa
+          path: dist/windows-installer-qa/
+          if-no-files-found: warn
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-windows-installer
+          path: dist/strata-*-windows-x86_64-setup.exe
+          if-no-files-found: error
+          retention-days: 30
 
-  release-linux:
+  release:
     needs: [linux, windows]
     runs-on: ubuntu-24.04
     if: github.ref == 'refs/heads/main'
@@ -87,7 +155,11 @@ jobs:
         with:
           name: strata-linux-installer
           path: release
-      - name: Publish verified installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-windows-installer
+          path: release
+      - name: Publish verified Linux and Windows installers
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -101,11 +173,11 @@ jobs:
             exit 0
           fi
           cd release
-          sha256sum strata-*-linux-x86_64.tar.gz > SHA256SUMS.txt
+          sha256sum strata-*-linux-x86_64.tar.gz strata-*-windows-x86_64-setup.exe > SHA256SUMS.txt
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release already published; preserving its assets."
             exit 0
           fi
-          gh release create "$tag" strata-*-linux-x86_64.tar.gz SHA256SUMS.txt \
-            --target "$GITHUB_SHA" --latest --title "Strata $version (Linux)" \
-            --notes "Linux x86_64 installer (Ubuntu/Zorin 24.04 or glibc ≥ 2.39). Extract and run ./install.sh as your normal user. System uninstall operations request authorization only when necessary."
+          gh release create "$tag" strata-*-linux-x86_64.tar.gz strata-*-windows-x86_64-setup.exe SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --latest --title "Strata $version" \
+            --notes "Windows x64: run the Setup EXE (per-user, no administrator required; unsigned). Linux x86_64: extract the tar.gz and run ./install.sh as your normal user. Normal upgrades preserve preferences and history. Scheduled cleanup is Linux-only; Windows cleanup is manual and fail-closed. Verify downloads with SHA256SUMS.txt."

@@ -2,7 +2,7 @@
 
 A visual disk cleaner and system monitor for Linux, Windows and macOS, built in Rust with GPUI. Explore your computer as a living landscape.
 
-**[Download the latest release](https://github.com/Quang-APP/strata/releases/latest)**
+**[Download the latest release](https://github.com/Quang-APP/strata/releases/latest)** — Windows x64 Setup and Linux x86_64 installer.
 
 ![Strata Disk shows free space and color-coded storage layers](docs/screenshots/disk.png)
 
@@ -11,7 +11,7 @@ A visual disk cleaner and system monitor for Linux, Windows and macOS, built in 
 - Find and clear unnecessary files by storage layer.
 - Explore disk usage with an interactive treemap.
 - Monitor CPU, memory, GPU and other system activity.
-- Manage installed apps, duplicate files, startup and scheduled cleanup.
+- Manage installed apps, duplicate files, startup and scheduled cleanup (Linux).
 
 ## Learn more
 
