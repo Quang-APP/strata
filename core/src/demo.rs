@@ -32,6 +32,7 @@ pub fn sample(cpu_name: &mut String) -> Sample {
     let cpu = cores.iter().sum::<f32>() / 16.0;
     let gib = |value: f32| (value * (1u64 << 30) as f32) as u64;
     let process = |name: &str, count, cpu: f32, memory: f32| Process {
+                    identity: None,
         name: name.into(),
         count,
         members: Vec::new(),

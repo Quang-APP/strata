@@ -74,14 +74,24 @@ const NEEDED: &[&str] = &[
     "tccd",
 ];
 
-/// Why a row has no button to end it, or nothing if it has one.
-pub fn refusal(process: &Process) -> Option<&'static str> {
+/// Cheap reviewability check, suitable for rendering rows. Actual authority is
+/// rechecked at the native end entry point.
+pub fn review_refusal(process: &Process) -> Option<&'static str> {
     if process.members.iter().any(|member| member.pid == std::process::id()) {
         return Some("This is Strata");
     }
     if NEEDED.iter().any(|name| name.eq_ignore_ascii_case(&process.name)) {
         return Some("The desktop needs it");
     }
+    #[cfg(target_os="linux")]
+    if process.identity.is_none(){return Some("Its executable identity cannot be verified");}
+    #[cfg(target_os="linux")]
+    if process.identity.as_ref().is_some_and(|id|id.uid!=unsafe{libc::geteuid()}){return Some("It belongs to another user");}
+    None
+}
+/// Recheck current ownership before issuing any signal.
+pub fn refusal(process: &Process) -> Option<&'static str>{
+    if let Some(reason)=review_refusal(process){return Some(reason);}
     if process.members.iter().all(|&member| !platform::is_ours(member)) {
         return Some("It belongs to the system");
     }
@@ -102,7 +112,11 @@ pub fn end(process: &Process, force: bool) -> Result<usize, String> {
         if !platform::is_ours(member) {
             continue;
         }
-        match platform::end(member, force) {
+        #[cfg(target_os="linux")]
+        let result=platform::end_verified(member, process.identity.as_ref().expect("checked"), force);
+        #[cfg(not(target_os="linux"))]
+        let result=platform::end(member, force);
+        match result {
             Ok(()) => told += 1,
             Err(error) => last = error.to_string(),
         }

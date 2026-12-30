@@ -88,6 +88,7 @@ impl Home {
             selected: true,
             command: None,
             parts: Vec::new(),
+            snapshot: None,
         }
     }
 }

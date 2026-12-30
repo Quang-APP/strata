@@ -216,6 +216,7 @@ fn push(
         selected: false,
         command: Some(command),
         parts: Vec::new(),
+            snapshot: None,
     });
 }
 

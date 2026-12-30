@@ -8,13 +8,15 @@ use std::{
 };
 
 use super::{App, Plan, UninstallError};
-use crate::background::run;
+use crate::background::run_query as run;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Source {
     Apt { package: String },
     Flatpak { id: String, arch: String, branch: String, installation: String },
     Snap { name: String },
+    Manual { desktop:PathBuf, executable:PathBuf },
+    Rpm { package:String, desktop:PathBuf },
 }
 
 pub struct Place {
@@ -62,7 +64,78 @@ pub fn list() -> Vec<App> {
         let snaps = scope.spawn(snaps);
         (packages(), (flatpaks.join().unwrap_or_default(), snaps.join().unwrap_or_default()))
     });
-    [packages, flatpaks, snaps].concat()
+    let mut installed=[packages,flatpaks,snaps].concat();
+    let mut known:HashSet<String>=installed.iter().flat_map(|app|app.keys.iter().cloned()).collect();
+    for app in manual_entries().into_iter().chain(rpm_entries()) {
+        if app.keys.iter().any(|key|known.contains(key)){continue}
+        known.extend(app.keys.iter().cloned());
+        installed.push(app);
+    }
+    installed
+}
+
+/// Read launcher metadata only. Never execute its Exec field, and never
+/// assume an arbitrary directory belongs exclusively to an application.
+fn manual_entries()->Vec<App>{
+    let mut dirs=vec![PathBuf::from("/usr/local/share/applications")];
+    if let Some(home)=std::env::var_os("HOME"){
+        dirs.push(std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+            .unwrap_or_else(||PathBuf::from(home).join(".local/share")).join("applications"));
+    }
+    dirs.into_iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+        .filter_map(|entry| {
+            let path=entry.path();
+            let text=desktop_text(&path)?;
+            let data=read_entry(&text);
+            let exec=literal_executable(data.get("Exec")?)?;
+            if !exec.is_file() || !(exec.starts_with("/opt") || exec.starts_with("/usr/local") || std::env::var_os("HOME").is_some_and(|h|exec.starts_with(h))) {return None}
+            launcher_app(&path,Source::Manual{desktop:path.clone(),executable:exec.clone()},
+                if exec.extension().is_some_and(|x|x.eq_ignore_ascii_case("AppImage")){"AppImage · manual removal"}else{"Manual install · original uninstaller"})
+        }).collect()
+}
+fn literal_executable(exec:&str)->Option<PathBuf>{
+    let input=exec.trim_start();
+    let word=if let Some(rest)=input.strip_prefix('"'){rest.split_once('"')?.0}
+        else{input.split_ascii_whitespace().next()?};
+    if !word.starts_with('/') || word.contains(['\\','%',';','|','&','`','$']){return None}
+    Some(PathBuf::from(word))
+}
+fn desktop_text(path:&Path)->Option<String>{
+    use std::{io::Read,os::unix::fs::OpenOptionsExt};
+    if path.extension()?.to_str()? != "desktop"{return None}
+    // O_NONBLOCK prevents a FIFO swapped in between inspection and open;
+    // O_NOFOLLOW prevents symlink substitution.
+    let file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK|libc::O_NOFOLLOW).open(path).ok()?;
+    let meta=file.metadata().ok()?;
+    if !meta.is_file() || meta.len()>256*1024{return None}
+    let mut bytes=Vec::new();
+    file.take(256*1024+1).read_to_end(&mut bytes).ok()?;
+    if bytes.len()>256*1024{return None}
+    String::from_utf8(bytes).ok()
+}
+fn launcher_app(path:&Path,source:Source,note:&str)->Option<App>{
+    if path.extension()?.to_str()? != "desktop" { return None; }
+    let text=desktop_text(path)?;
+    let entry=read_entry(&text);
+    if entry.get("Type")!=Some(&"Application") || entry.get("Hidden")==Some(&"true")||entry.get("NoDisplay")==Some(&"true"){return None}
+    let name=entry.get("Name")?.to_string();
+    let mut keys=vec![path.file_stem()?.to_string_lossy().into_owned()];
+    keys.extend(entry.get("StartupWMClass").map(|s|s.to_string()));
+    let icons=entry.get("Icon").map(|s|s.to_string()).into_iter().collect();
+    Some(App{name,keys,icons,source,note:note.into(),size:None,publisher:None})
+}
+fn rpm_entries()->Vec<App>{
+    if !Path::new("/usr/bin/rpm").is_file(){return Vec::new()}
+    let mut command=Command::new("/usr/bin/rpm");
+    command.args(["-qa","--qf","[%{=NAME}\t%{FILENAMES}\n]"]);
+    let text=run(&mut command).unwrap_or_default();
+    let mut seen=HashSet::new();
+    text.lines().filter_map(|l| {
+        let (package,file)=l.split_once('\t')?;
+        if !is_plain(package)||!file.starts_with("/usr/share/applications/")||!file.ends_with(".desktop")||!seen.insert(package){return None}
+        let desktop=PathBuf::from(file);
+        launcher_app(&desktop,Source::Rpm{package:package.to_string(),desktop:desktop.clone()},"RPM package · native manager")
+    }).collect()
 }
 
 /// The `[Desktop Entry]` part of a `.desktop` file.
@@ -295,6 +368,8 @@ fn is_plain(name: &str) -> bool {
 
 fn valid_source(source: &Source) -> bool {
     match source {
+        Source::Manual { .. } => true,
+        Source::Rpm { package, .. } => is_plain(package),
         Source::Apt { package } => is_plain(package) && package.len() >= 2
             && package.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"+.-".contains(&c)),
         Source::Flatpak { id, arch, branch, installation } => id.contains('.') && id.split('.').all(is_plain)
@@ -317,7 +392,7 @@ fn flatpak_ref(id: &str, arch: &str, branch: &str) -> String {
 }
 
 fn admin_required(source: &Source) -> bool {
-    !matches!(source, Source::Flatpak { installation, .. } if installation == "user")
+    !matches!(source, Source::Manual {..}) && !matches!(source, Source::Flatpak { installation, .. } if installation == "user")
 }
 
 fn apt_simulate(package: &str) -> Command {
@@ -392,6 +467,8 @@ pub fn plan(app: &App) -> Plan {
             }
         }
         Source::Flatpak { .. } => {}
+        Source::Manual { .. } => {plan.refused=Some("Manual install: use its original uninstaller. Strata does not guess which files to delete.".into());}
+        Source::Rpm { .. } => {plan.refused=Some("Use your native RPM package manager to review dependencies and remove this app.".into());}
     }
     plan
 }
@@ -426,9 +503,10 @@ fn read_rehearsal(text: &str) -> Vec<&str> {
 /// executable is ever elevated. Polkit collects any required password itself.
 fn removal_command(source: &Source) -> (Command, bool) {
     match source {
+        Source::Manual { .. } | Source::Rpm { .. } => unreachable!("Read-only discovery"),
         Source::Apt { package } => {
             let mut command = Command::new(PKEXEC);
-            command.args(["--disable-internal-agent", APT, "-y", "-q", "-o", "APT::Get::AutomaticRemove=false",
+            command.args(["--disable-internal-agent", APT, "-o", "APT::Get::Assume-Yes=false", "-o", "APT::Get::Assume-No=false", "-o", "APT::Get::AutomaticRemove=false",
                 "-o", "APT::Get::Allow-Remove-Essential=false", "purge", "--", package]);
             (command, true)
         }
@@ -454,7 +532,8 @@ fn removal_command(source: &Source) -> (Command, bool) {
 fn terminal_command(source: &Source) -> String {
     // Called only after strict validation. No -y: show the native confirmation again.
     match source {
-        Source::Apt { package } => format!("sudo /usr/bin/apt-get -o APT::Get::AutomaticRemove=false purge -- {package}"),
+        Source::Manual { .. } | Source::Rpm { .. } => String::new(),
+        Source::Apt { package } => format!("sudo /usr/bin/apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false -o APT::Get::AutomaticRemove=false -o APT::Get::Allow-Remove-Essential=false purge -- {package}"),
         Source::Snap { name } => format!("sudo /usr/bin/snap remove {name}"),
         Source::Flatpak { id, arch, branch, installation } =>
             format!("sudo /usr/bin/flatpak uninstall --app {} {}", flatpak_place(installation), flatpak_ref(id, arch, branch)),
@@ -521,6 +600,7 @@ fn uninstall_with(
     if let Some(reason) = &approved.refused {
         return Err(UninstallError::Failed(reason.clone()));
     }
+    if matches!(app.source,Source::Manual{..}|Source::Rpm{..}) {return Err(UninstallError::Failed("Use the original/native uninstaller".into()));}
     if !valid_source(&app.source) {
         return Err(UninstallError::Failed("Its package has an odd name".into()));
     }
@@ -529,6 +609,12 @@ fn uninstall_with(
     let current = read_plan(app);
     if current.refused.is_some() || current.also != approved.also {
         return Err(UninstallError::PlanChanged(current));
+    }
+    // Apt can change its transaction after simulation. Require the actual native
+    // transaction prompt under its package-manager lock; do not launch pkexec
+    // with non-interactive approval of a potentially different transaction.
+    if matches!(app.source, Source::Apt { .. }) {
+        return Err(auth_error(&app.source, "Native APT review required. No removal has started; review the actual package list in your terminal.".into()));
     }
     let (mut command, elevated) = removal_command(&app.source);
     command.env("LC_ALL", "C").stdin(Stdio::null());
@@ -543,6 +629,7 @@ fn uninstall_with(
 /// Query only the relevant package manager; never rescan all app icons or their file sizes.
 fn is_installed(source: &Source) -> io::Result<bool> {
     match source {
+        Source::Manual { .. } | Source::Rpm { .. } => Err(io::Error::other("Read-only discovery")),
         Source::Apt { package } => {
             let text = fs::read_to_string("/var/lib/dpkg/status")?;
             Ok(dpkg_has_files(&text, package))
@@ -585,6 +672,13 @@ pub fn desktops() -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_manual_exec_parsing() {
+        assert_eq!(literal_executable("\"/home/test/My App.AppImage\" %F"),Some(PathBuf::from("/home/test/My App.AppImage")));
+        assert!(literal_executable("env /bin/x").is_none());
+        assert!(literal_executable("/opt/x;touch").is_none());
+    }
 
     #[test]
     fn reads_package_lists() {
@@ -650,7 +744,7 @@ mod tests {
         let (command, elevated) = removal_command(&apt("g++"));
         assert!(elevated);
         assert_eq!(command.get_program(), PKEXEC);
-        assert_eq!(args(&command), ["--disable-internal-agent", APT, "-y", "-q", "-o",
+        assert_eq!(args(&command), ["--disable-internal-agent", APT, "-o", "APT::Get::Assume-Yes=false", "-o", "APT::Get::Assume-No=false", "-o",
             "APT::Get::AutomaticRemove=false", "-o", "APT::Get::Allow-Remove-Essential=false",
             "purge", "--", "g++"]);
         let (command, elevated) = removal_command(&snap("spotify"));
@@ -755,6 +849,10 @@ mod tests {
         assert!(matches!(uninstall_with(&app, &approved, |_| blocked,
             |_| panic!("must not elevate a refused plan"), |_| panic!("must not verify")),
             Err(UninstallError::PlanChanged(_))));
+        assert!(matches!(uninstall_with(&app, &approved, |_| approved.clone(),
+            |_| panic!("must never launch APT"), |_| panic!("no removal yet")),
+            Err(UninstallError::Authentication { .. })));
+        let app = self::app(snap("paint"));
         assert!(matches!(uninstall_with(&app, &approved, |_| approved.clone(),
             |_| output(126, ""), |_| panic!("must not verify cancelled")),
             Err(UninstallError::Cancelled)));

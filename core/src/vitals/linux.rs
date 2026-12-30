@@ -10,12 +10,12 @@ use std::{
 
 use crate::{end::Member, flow};
 
-use super::{Disk, Gpu, Memory, Process, Sample, nvml::Nvml, tidy_cpu_name};
+use super::{Disk, Gpu, Memory, Process, ProcessIdentity, Sample, nvml::Nvml, tidy_cpu_name};
 
 pub struct Sampler {
     pub cpu_name: String,
     cpu_before: Vec<(u64, u64)>,
-    process_before: HashMap<u32, u64>,
+    process_before: HashMap<(u32,u64), u64>,
     sampled_at: Option<Instant>,
     cpu_sensor: Option<PathBuf>,
     gpu: GpuSource,
@@ -122,11 +122,11 @@ impl Sampler {
         (all, cores)
     }
 
-    /// Groups processes by name, so a browser is one row and not forty.
+    /// Groups only verified executable/UID/dedicated application scope; unidentified or unscoped processes stay separate.
     fn processes(&mut self, elapsed: f64, cores: usize) -> (Vec<Process>, usize) {
         let mut before = std::mem::take(&mut self.process_before);
         let mut after = HashMap::with_capacity(before.len());
-        let mut groups: HashMap<String, Process> = HashMap::new();
+        let mut groups: HashMap<(Option<ProcessIdentity>,u32), Process> = HashMap::new();
         let mut buffer = String::new();
         let mut path = String::new();
         let capacity = (elapsed * self.ticks_per_second * cores.max(1) as f64).max(1.0);
@@ -146,15 +146,19 @@ impl Sampler {
                 continue;
             };
             let spent = before
-                .remove(&pid)
+                .remove(&(pid,started))
                 .map_or(0, |earlier| ticks.saturating_sub(earlier));
-            after.insert(pid, ticks);
+            after.insert((pid,started), ticks);
             // Kernel threads have no memory of their own.
             if pages == 0 {
                 continue;
             }
-            let group = groups.entry(name.to_string()).or_insert_with(|| Process {
-                name: name.to_string(),
+            let identity=identity(pid,started);
+            let shown=identity.as_ref().and_then(|i|i.exe.file_name()).map(|f|f.to_string_lossy().into_owned()).unwrap_or_else(||name.to_string());
+            let key=(identity.clone(),if identity.is_none(){pid}else{0});
+            let group = groups.entry(key).or_insert_with(|| Process {
+                identity,
+                name: shown,
                 count: 0,
                 members: Vec::new(),
                 cpu: 0.0,
@@ -225,7 +229,7 @@ pub fn parse_process(stat: &str) -> Option<(&str, u64, u64, u64)> {
     let fields: Vec<&str> = stat.get(close + 2..)?.split(' ').collect();
     let field = |ix: usize| fields.get(ix).and_then(|value| value.trim().parse().ok());
     let ticks: u64 = field(11).unwrap_or(0) + field(12).unwrap_or(0);
-    Some((name, ticks, field(21).unwrap_or(0), field(19).unwrap_or(0)))
+    Some((name, ticks, field(21)?, field(19)?))
 }
 
 /// When a process started, in ticks since the computer did. `None` once it is gone.
@@ -241,6 +245,32 @@ pub(crate) fn started(pid: u32) -> Option<u64> {
 pub(crate) fn owner(pid: u32) -> Option<u32> {
     use std::os::unix::fs::MetadataExt as _;
     fs::metadata(format!("/proc/{pid}")).ok().map(|meta| meta.uid())
+}
+
+
+/// Read identity after reading start time and repeat it after the reads. A
+/// truncated comm is display information only. Shared sessions/cgroups without
+/// explicit app scope are deliberately single-PID rows.
+fn scoped(cgroup:&str)->bool {
+    cgroup.lines().filter_map(|l|l.rsplit_once(':').map(|x|x.1))
+        .flat_map(|p|p.split('/'))
+        .any(|p|p.starts_with("app-")&&(p.ends_with(".scope")||p.ends_with(".service")))
+}
+pub(crate) fn identity(pid:u32,observed_start:u64)->Option<ProcessIdentity>{
+    use std::os::unix::fs::MetadataExt;
+    if started(pid)?!=observed_start||observed_start==0{return None}
+    let base=PathBuf::from(format!("/proc/{pid}"));
+    let uid=fs::metadata(&base).ok()?.uid();
+    let exe=fs::read_link(base.join("exe")).ok()?;
+    let meta=fs::metadata(base.join("exe")).ok()?;
+    let cgroup=fs::read_to_string(base.join("cgroup")).ok()?;
+    let final_meta=fs::metadata(base.join("exe")).ok()?;
+    if started(pid)?!=observed_start||fs::metadata(&base).ok()?.uid()!=uid
+        ||fs::read_link(base.join("exe")).ok()?!=exe
+        ||final_meta.dev()!=meta.dev()||final_meta.ino()!=meta.ino()
+        ||fs::read_to_string(base.join("cgroup")).ok()?!=cgroup{return None}
+    let single_pid=if scoped(&cgroup){None}else{Some(pid)};
+    Some(ProcessIdentity{exe,dev:meta.dev(),ino:meta.ino(),uid,cgroup,single_pid})
 }
 
 fn cpu_name() -> String {
@@ -420,4 +450,32 @@ pub(super) fn find_symbol(library: *mut c_void, name: &CStr) -> Option<*mut c_vo
     // SAFETY: the handle came from `dlopen`, and the name is NUL-terminated.
     let address = unsafe { libc::dlsym(library, name.as_ptr()) };
     (!address.is_null()).then_some(address)
+}
+
+/// Proportional and private resident bytes for the reviewed group, or error if
+/// any member denies access or changed. Never substitute RSS for PSS.
+pub fn proportional_memory(process:&Process)->std::io::Result<(u64,u64)>{
+    let expected=process.identity.as_ref().ok_or_else(||std::io::Error::other("Unknown identity"))?;
+    let mut pss=0u64;let mut uss=0u64;
+    for member in &process.members{
+        if identity(member.pid,member.started).as_ref()!=Some(expected){return Err(std::io::Error::other("Process changed"));}
+        let text=fs::read_to_string(format!("/proc/{}/smaps_rollup",member.pid))?;
+        let (p,u)=parse_proportional_memory(&text).ok_or_else(||std::io::Error::other("Unknown counters"))?;
+        if identity(member.pid,member.started).as_ref()!=Some(expected){return Err(std::io::Error::other("Process changed"));}
+        pss=pss.saturating_add(p);uss=uss.saturating_add(u);
+    }
+    Ok((pss,uss))
+}
+fn parse_proportional_memory(text:&str)->Option<(u64,u64)>{
+    let read=|name:&str| text.lines().find_map(|l|{
+        let mut fields=l.strip_prefix(name)?.split_whitespace();
+        let kib=fields.next()?.parse::<u64>().ok()?;
+        (fields.next()==Some("kB")).then_some(kib.saturating_mul(1024))
+    });
+    Some((read("Pss:")?,read("Private_Clean:")?.saturating_add(read("Private_Dirty:")?)))
+}
+#[test]
+fn pss_is_not_rss(){
+    assert_eq!(parse_proportional_memory("Rss:  900 kB\nPss: 400 kB\nPrivate_Clean: 100 kB\nPrivate_Dirty: 30 kB"),Some((400*1024,130*1024)));
+    assert!(parse_proportional_memory("Rss: 900 kB").is_none());
 }

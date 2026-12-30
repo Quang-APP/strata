@@ -180,6 +180,7 @@ fn leftovers(env: &Env, app: &App, all: &[App]) -> Vec<Item> {
 
 fn item(path: &Path, what: &str) -> Option<Item> {
     let meta = sys::identify(path).ok()?;
+    let snapshot=crate::snapshot::Snapshot::capture(path,meta.dev).ok();
     Some(Item {
         // Moved to the Trash, never deleted, and checked like every other cleanup.
         layer: Layer::Large,
@@ -191,9 +192,10 @@ fn item(path: &Path, what: &str) -> Option<Item> {
         dev: meta.dev,
         ino: meta.ino,
         is_dir: meta.is_dir,
-        selected: true,
+        selected: snapshot.is_some() && what.eq_ignore_ascii_case("Cache"),
         command: None,
         parts: Vec::new(),
+        snapshot,
     })
 }
 

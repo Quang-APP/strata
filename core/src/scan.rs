@@ -79,15 +79,15 @@ impl Layer {
                  Anything deleted over 30 days ago is ticked."
             }
             Layer::AppCaches => {
-                "Copies apps keep to load faster. Each app rebuilds its own, so its next start may be \
+                "Copies apps keep to load faster. Selected caches move to the Trash; empty it to reclaim space. Each app rebuilds its own, so its next start may be \
                  slower. Close the apps that are open first."
             }
             Layer::Packages => {
-                "Downloads kept by npm, Cargo, Composer, pip and friends. \
+                "Downloads kept by npm, Cargo, Composer, pip and friends. They move to the Trash. \
                  They are fetched again the next time a project needs them."
             }
             Layer::Builds => {
-                "Folders a build or install command recreates. \
+                "Folders a build or install command recreates. They move to the Trash. \
                  Projects you haven't touched for 30 days are ticked."
             }
             Layer::System => {
@@ -115,7 +115,8 @@ impl Layer {
 
     pub fn fate(self) -> Fate {
         match self {
-            Layer::Trash | Layer::AppCaches | Layer::Packages | Layer::Builds => Fate::Delete,
+            Layer::Trash => Fate::Delete,
+            Layer::AppCaches | Layer::Packages | Layer::Builds => Fate::Trash,
             Layer::System => Fate::Locked,
             Layer::Downloads | Layer::Large => Fate::Trash,
         }
@@ -148,10 +149,12 @@ pub struct Item {
     pub command: Option<String>,
     /// When not empty, only these go, and `path` itself stays. The temp folder works this way.
     pub parts: Vec<Part>,
+    pub snapshot: Option<crate::snapshot::Snapshot>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Part {
+    pub snapshot: Option<crate::snapshot::Snapshot>,
     pub path: PathBuf,
     pub modified: i64,
     pub dev: u64,
@@ -999,7 +1002,10 @@ impl Walk<'_> {
             .unwrap()
             .into_iter()
             .partition(|owner| owner.is_temp);
-        let temp = temp_item(self.env, self.now, &temp);
+        // One global metadata inventory budget per report, charging long path names. Large/uncertain
+        // candidates remain visible but cannot be cleaned without a new review.
+        let mut budget=250_000usize;
+        let temp = temp_item(self.env, self.now, &temp, &mut budget);
         let mut items: Vec<Item> = owners
             .into_iter()
             .filter_map(|owner| {
@@ -1032,12 +1038,14 @@ impl Walk<'_> {
                     selected: owner.claim.ticked,
                     command: None,
                     parts: Vec::new(),
+                    snapshot: reviewed_snapshot(&owner.path,owner.dev,&mut budget),
                     path: owner.path.clone(),
                 })
             })
             .chain(temp)
             .chain(system)
             .collect();
+        for item in &mut items { if item.layer != Layer::System && ((item.parts.is_empty() && item.snapshot.is_none()) || item.parts.iter().any(|part|part.snapshot.is_none())) { item.selected=false;item.note.push_str(" · Cannot verify all contents; stays until a safe rescan"); } }
         items.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
 
         let mut totals = [0; LAYER_COUNT];
@@ -1071,8 +1079,16 @@ impl Walk<'_> {
     }
 }
 
+fn reviewed_snapshot(path:&Path,dev:u64,budget:&mut usize)->Option<crate::snapshot::Snapshot>{
+    if *budget==0{return None}
+    match crate::snapshot::Snapshot::capture_limited(path,dev,*budget){
+        Ok(snapshot)=>{*budget=budget.saturating_sub(snapshot.len());Some(snapshot)}
+        Err(_)=>{*budget=budget.saturating_sub(150_000);None}
+    }
+}
+
 /// One row for everything in the temp folder that has rested for a day.
-fn temp_item(env: &Env, now: i64, owners: &[Arc<Owner>]) -> Option<Item> {
+fn temp_item(env: &Env, now: i64, owners: &[Arc<Owner>], budget:&mut usize) -> Option<Item> {
     let rested: Vec<_> = owners
         .iter()
         .filter(|owner| now - owner.last_used.load(Relaxed) > TEMP_REST)
@@ -1096,9 +1112,11 @@ fn temp_item(env: &Env, now: i64, owners: &[Arc<Owner>]) -> Option<Item> {
         is_dir: true,
         selected: true,
         command: None,
+        snapshot: None,
         parts: rested
             .iter()
             .map(|owner| Part {
+                snapshot: reviewed_snapshot(&owner.path,owner.dev,budget),
                 path: owner.path.clone(),
                 modified: owner.modified,
                 dev: owner.dev,

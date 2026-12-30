@@ -27,3 +27,5 @@ pub mod system_junk;
 pub mod tray;
 pub mod vitals;
 pub mod when;
+
+pub mod snapshot;

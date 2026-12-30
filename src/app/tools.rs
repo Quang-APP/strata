@@ -70,8 +70,7 @@ impl Tool {
                  are left out."
             }
             Tool::Apps => {
-                "Each app is removed by whatever installed it. What it leaves in your home folder can go \
-                 along."
+                "Supported apps use their own uninstaller. Settings and data stay unless selected."
             }
             Tool::Startup => "What starts by itself when you log in. Switching it off removes nothing.",
             Tool::Autopilot => "What Strata does while its window is closed. All of it is off until you say so.",
@@ -101,6 +100,7 @@ struct Copies {
     /// The list as rows: a group, or a copy in it.
     rows: Vec<(usize, Option<usize>)>,
     removing: bool,
+    removal_progress: Option<Arc<clean::Progress>>,
     note: Option<Note>,
 }
 
@@ -698,22 +698,24 @@ impl Strata {
             return;
         }
         self.tools.copies.removing = true;
+        let progress=Arc::new(clean::Progress::default());
+        self.tools.copies.removal_progress=Some(progress.clone());
         cx.spawn(async move |this, cx| {
-            let (gone, entry, kept) = cx
+            let (gone, entry, kept, stopped) = cx
                 .background_executor()
                 .spawn(async move {
-                    let progress = clean::Progress::default();
                     let gone = copies::remove(&env, &groups, &progress);
                     let mut entry = autopilot::entry(How::Copies, &[], &gone, &progress);
                     entry.what.insert(format::plural(gone.len(), "copy", "copies"), entry.trashed);
                     let _ = state::remember(&entry);
                     let kept = progress.skipped.lock().unwrap().first().map(|skipped| skipped.reason.clone());
-                    (gone, entry, kept)
+                    (gone, entry, kept, progress.cancel.load(Relaxed))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let copies = &mut this.tools.copies;
                 copies.removing = false;
+                copies.removal_progress=None;
                 if let Some(groups) = &mut copies.groups {
                     for group in groups.iter_mut() {
                         group.copies.retain(|copy| !gone.contains(&copy.path));
@@ -721,7 +723,7 @@ impl Strata {
                     groups.retain(|group| group.copies.len() > 1);
                     copies.rows = rows_of(groups);
                 }
-                let moved = format!("{} moved to {BIN}.", format::bytes(entry.trashed));
+                let moved = format!("{}{} moved to {BIN}.", if stopped {"Stopped. "}else{""}, format::bytes(entry.trashed));
                 copies.note = match kept {
                     Some(reason) => {
                         Note::new(false, format!("{moved} {} stayed: {reason}.", format::count(entry.kept.into())))
@@ -1207,6 +1209,7 @@ impl Strata {
                         .px(px(8.0))
                         .on_click(cx.listener(|this, _, _, cx| this.remove_copies(cx)))
                 })
+                .when(state.removing, |row| row.child(quiet(button("copies-stop","Stop"),colors).on_click(cx.listener(|this,_,_,cx| { if let Some(progress)=&this.tools.copies.removal_progress { progress.cancel.store(true,Relaxed); } cx.notify(); }))))
                 .when(ticked > 0 && !state.removing, |row| {
                     row.child(
                         quiet(button("copies-none", "Untick"), colors)
@@ -1527,7 +1530,7 @@ impl Strata {
             return body.child(muted("Looking at what it left where", colors).px(px(24.0)));
         };
         if let Some(reason) = &plan.refused {
-            return body.child(div().px(px(24.0)).text_size(px(14.0)).line_height(px(21.0)).child(format!("{reason}.")));
+            return body.child(div().px(px(24.0)).text_size(px(14.0)).line_height(px(21.0)).child(reason.clone()));
         }
         let title = |text: &'static str| {
             div().px(px(24.0)).pt(px(6.0)).pb(px(6.0)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(text)
@@ -1686,15 +1689,8 @@ impl Strata {
         let settings = &self.tools.settings;
         let clock = Clock::load();
         let next = settings.every.map(|every| format!("Next on {}.", super::day(clock.next(every))));
-        let takes = match (settings.old_trash, settings.idle_builds) {
-            (false, false) => "Only caches go.",
-            (true, false) => "Only caches and old Trash go.",
-            (false, true) => "Only caches and idle build output go.",
-            (true, true) => "Only caches, old Trash and idle build output go.",
-        };
         let about = format!(
-            "{takes} Your own files never do, and a cache that an open app uses waits.{}{}",
-            if next.is_some() { " " } else { "" },
+            "Scheduled runs only remove verified old Trash if enabled. Caches and build output stay for manual review; uncertain files stay. {}",
             next.unwrap_or_default()
         );
         let every = [("Off", None), ("Weekly", Some(Every::Week)), ("Monthly", Some(Every::Month))];
@@ -1769,8 +1765,7 @@ impl Strata {
                         .on_click(cx.listener(|this, _, _, cx| this.change_settings(|to| to.old_trash = !to.old_trash, cx))),
                 )
                 .child(
-                    row("idle-builds", "Idle build output", "Projects not touched for 30 days", settings.idle_builds)
-                        .on_click(cx.listener(|this, _, _, cx| this.change_settings(|to| to.idle_builds = !to.idle_builds, cx))),
+                    muted("Idle build output: manual review only", colors).px(px(24.0)).pb(px(12.0)),
                 )
                 .child(muted(about, colors).px(px(24.0)).pt(px(8.0)).pb(px(14.0)))
                 .child(div().mx(px(24.0)).mb(px(10.0)).h(px(1.0)).flex_none().bg(ink.alpha(0.12)))

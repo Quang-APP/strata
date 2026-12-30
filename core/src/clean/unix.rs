@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::Progress;
-use crate::scan::Env;
+use crate::{scan::Env,snapshot::Snapshot};
 
 /// Folders on the way to the data of apps, or with files of the user.
 /// Programs live here, and each is removed by what installed it.
@@ -50,12 +50,22 @@ pub fn belongs_to_user(path: &Path) -> bool {
 }
 
 /// Removes `path` for good, and everything in it if it is a folder on the disk `dev`.
-pub fn delete(path: &Path, dev: u64, progress: &Progress) -> io::Result<()> {
+pub fn delete(path: &Path, dev: u64, snapshot:&Snapshot, progress: &Progress) -> io::Result<()> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other("It has no name"));
     };
-    let parent = open_dir(None, parent.as_os_str())?;
-    remove_entry(&parent, &c_string(name)?, dev, progress, 0)
+    // Traverse every component relative to an already-open directory. Never
+    // follow a symlink in an ancestor swapped in after the external check.
+    let mut anchored=open_dir(None,OsStr::new("/"))?;
+    for component in parent.components(){
+        match component {
+            std::path::Component::RootDir=>{},
+            std::path::Component::Normal(name)=>anchored=open_dir(Some(anchored.as_raw_fd()),name)?,
+            _=>return Err(io::Error::other("Non-canonical path")),
+        }
+    }
+    let parent=anchored;
+    remove_entry(&parent, &c_string(name)?, dev, snapshot, Path::new(""), progress, 0)
 }
 
 /// Removes the record of where a file in the Trash came from. On a Mac, Finder keeps those.
@@ -134,21 +144,15 @@ fn unlink(parent: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
         // SAFETY: `name` is NUL-terminated and the descriptor is open.
         check_call(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
     };
-    attempt().or_else(|error| {
-        if error.kind() != io::ErrorKind::PermissionDenied {
-            return Err(error);
-        }
-        // Go marks its module cache read-only. We own these folders, so open them up and retry.
-        // SAFETY: the descriptor is open.
-        check_call(unsafe { libc::fchmod(parent.as_raw_fd(), 0o700) })?;
-        attempt()
-    })
+    attempt()
 }
 
 fn remove_entry(
     parent: &OwnedFd,
     name: &CStr,
     dev: u64,
+    snapshot: &Snapshot,
+    relative: &Path,
     progress: &Progress,
     depth: usize,
 ) -> io::Result<()> {
@@ -156,7 +160,17 @@ fn remove_entry(
         return Err(io::ErrorKind::Interrupted.into());
     }
     let stat = stat_at(parent, name)?;
+    let expected=snapshot.get(relative).ok_or_else(||io::Error::other("New entry appeared after approval"))?;
+    let matches=|stat:&libc::stat,full:bool| {
+        stat.st_dev as u64==expected.dev&&stat.st_ino as u64==expected.ino
+        &&(stat.st_mode&libc::S_IFMT==libc::S_IFDIR)==expected.is_dir
+        &&(stat.st_mode&libc::S_IFMT==libc::S_IFLNK)==expected.link
+        &&(!full||(stat.st_mtime as i64==expected.modified&&stat.st_mtime_nsec as i64==expected.modified_sub
+           &&stat.st_ctime as i64==expected.changed&&stat.st_ctime_nsec as i64==expected.changed_sub&&stat.st_size as u64==expected.length))
+    };
+    if !matches(&stat,true){return Err(io::Error::other("Entry changed since approval"));}
     if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        if !matches(&stat_at(parent,name)?,true){return Err(io::Error::other("Entry changed while it was being removed"));}
         unlink(parent, name, 0)?;
         if stat.st_nlink <= 1 {
             progress
@@ -172,26 +186,27 @@ fn remove_entry(
         return Err(io::Error::other("Its folders are nested too deeply"));
     }
     let name_os = OsStr::from_bytes(name.to_bytes());
-    let dir = open_dir(Some(parent.as_raw_fd()), name_os).or_else(|error| {
-        if error.kind() != io::ErrorKind::PermissionDenied {
-            return Err(error);
-        }
-        // SAFETY: `name` is NUL-terminated. It was a real folder a moment ago, not a link.
-        check_call(unsafe { libc::fchmodat(parent.as_raw_fd(), name.as_ptr(), 0o700, 0) })?;
-        open_dir(Some(parent.as_raw_fd()), name_os)
-    })?;
+    let dir = open_dir(Some(parent.as_raw_fd()), name_os)?;
     // The folder we opened must be the one we looked at.
     // SAFETY: `stat` is plain data.
     unsafe {
         let mut opened: libc::stat = std::mem::zeroed();
         check_call(libc::fstat(dir.as_raw_fd(), &mut opened))?;
-        if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+        if !matches(&opened,true) {
             return Err(io::Error::other("It was replaced while being removed"));
         }
     }
-    for child in list(&dir)? {
-        remove_entry(&dir, &child, dev, progress, depth + 1)?;
+    let children=list(&dir)?;
+    for child in &children {
+        let child_relative=relative.join(OsStr::from_bytes(child.to_bytes()));
+        if snapshot.get(&child_relative).is_none(){return Err(io::Error::other("New entry appeared after approval"));}
     }
+    for child in children {
+        let child_relative=relative.join(OsStr::from_bytes(child.to_bytes()));
+        remove_entry(&dir, &child, dev, snapshot, &child_relative, progress, depth + 1)?;
+    }
+    // New contents are never followed; rmdir refuses a nonempty directory.
+    if !matches(&stat_at(parent,name)?,false){return Err(io::Error::other("Directory changed while being removed"));}
     drop(dir);
     unlink(parent, name, libc::AT_REMOVEDIR)
 }

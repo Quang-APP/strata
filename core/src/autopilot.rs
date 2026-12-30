@@ -1,7 +1,7 @@
 //! Cleaning without being asked each time.
 //!
-//! Only caches go, and what else was switched on: old Trash and old build output. Personal files
-//! are never touched here. A cache that a running app has open is left for the next time.
+//! Only verified old Trash explicitly enabled by the user is eligible for
+//! automatic removal. Other candidates stay for manual review.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -80,26 +80,51 @@ pub fn choose(items: Vec<Item>, settings: &Settings) -> Vec<Item> {
         .collect()
 }
 
-/// Files that programs of this user have open. Windows refuses to remove such files by itself.
-fn open_files() -> HashSet<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_dir("/proc")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit))
-            .filter_map(|entry| std::fs::read_dir(entry.path().join("fd")).ok())
-            .flat_map(|files| files.flatten())
-            .filter_map(|file| std::fs::read_link(file.path()).ok())
-            .collect()
+/// Automatic cleaning cannot prove a cache or build is idle: a process can
+/// open/map it after a successful check. Keep such files for explicit review.
+fn eligible_for_automatic_removal(item:&Item)->bool {
+    item.layer == Layer::Trash && item.snapshot.is_some()
+}
+/// On Linux, get a fresh conservative view of this user's open paths and
+/// memory maps. An unreadable live process is uncertainty, not an empty set.
+#[cfg(target_os="linux")]
+fn open_files()->std::io::Result<HashSet<PathBuf>> {
+    use std::{fs,os::unix::fs::MetadataExt};
+    let mut paths=HashSet::new();
+    let uid=unsafe { libc::geteuid() };
+    for entry in fs::read_dir("/proc")? {
+        let entry=entry?;
+        if !entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit){continue}
+        let path=entry.path();
+        let meta=match fs::metadata(&path){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,Err(e)=>return Err(e)};
+        if meta.uid()!=uid{continue}
+        let inspect=(|| -> std::io::Result<()> {
+            for fd in fs::read_dir(path.join("fd"))? {
+                match fs::read_link(fd?.path()) {
+                    Ok(p)=>{if p.is_absolute(){paths.insert(p);}},
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                    Err(e)=>return Err(e),
+                }
+            }
+            let maps=fs::read_to_string(path.join("maps"))?;
+            for line in maps.lines(){
+                if let Some((_,name))=line.split_once('/') {
+                    let name=name.strip_suffix(" (deleted)").unwrap_or(name);
+                    // /proc/maps encodes line breaks. Never assume escaped paths
+                    // are safely identifiable.
+                    if name.contains("\\"){return Err(std::io::Error::other("Uncertain mapped path"));}
+                    paths.insert(PathBuf::from(format!("/{name}")));
+                }
+            }
+            Ok(())
+        })();
+        if inspect.is_err() && path.exists(){return inspect.map(|_|paths);}
     }
-    #[cfg(target_os = "macos")]
-    {
-        vitals::process_ids().into_iter().flat_map(vitals::open_files).collect()
-    }
-    #[cfg(windows)]
-    HashSet::new()
+    Ok(paths)
+}
+#[cfg(not(target_os="linux"))]
+fn open_files()->std::io::Result<HashSet<PathBuf>> {
+    Err(std::io::Error::other("Open-file safety cannot be verified on this platform"))
 }
 
 /// Cleans if it is due. Returns what went into the history.
@@ -117,13 +142,16 @@ pub fn tidy() -> Option<Entry> {
 
 pub fn clean_now(env: &Env, settings: &Settings) -> Entry {
     let report = scan::scan(env, &Default::default());
-    let open = open_files();
-    let items: Vec<Item> = choose(report.items, settings)
-        .into_iter()
-        .filter(|item| !open.iter().any(|file| file.starts_with(&item.path)))
-        .collect();
-    let progress = clean::Progress::default();
-    let gone = clean::run(env, &items, &progress);
+    let items=choose(report.items, settings);
+    let progress=clean::Progress::default();
+    let mut gone=Vec::new();
+    for item in &items {
+        if !eligible_for_automatic_removal(item) || !open_files().is_ok_and(|open| !open.iter().any(|file| file.starts_with(&item.path))) {
+            progress.skipped.lock().unwrap().push(clean::Skipped{name:item.name.clone(),reason:"Needs manual review; active use cannot be ruled out".into()});
+            continue;
+        }
+        gone.extend(clean::run(env,std::slice::from_ref(item),&progress));
+    }
     entry(How::Schedule, &items, &gone, &progress)
 }
 
@@ -185,6 +213,7 @@ mod tests {
             selected,
             command: None,
             parts: Vec::new(),
+            snapshot: None,
         };
         let all = || Layer::ALL.iter().flat_map(|&layer| [item(layer, true), item(layer, false)]).collect();
         let layers = |settings: &Settings| -> Vec<Layer> {

@@ -113,9 +113,6 @@ pub fn run(env: &Env, items: &[Item], progress: &Progress) -> Vec<PathBuf> {
     remove_all(env, items, |item| item.layer.fate(), check, progress)
 }
 
-/// What moves to the Trash in one go. Few enough to stop between them.
-const TOGETHER: usize = 16;
-
 fn remove_all(
     env: &Env,
     items: &[Item],
@@ -153,7 +150,7 @@ fn remove_all(
             });
             continue;
         }
-        let count = rest.iter().take(TOGETHER).take_while(|item| to_trash(item)).count();
+        let count = rest.iter().take(1).take_while(|item| to_trash(item)).count();
         let (now, later) = rest.split_at(count);
         rest = later;
         let mut ready = Vec::new();
@@ -217,6 +214,7 @@ fn remove_parts(env: &Env, item: &Item, progress: &Progress) -> Result<(), Strin
             ino: part.ino,
             is_dir: part.is_dir,
             parts: Vec::new(),
+            snapshot: part.snapshot.clone(),
             layer: item.layer,
             name: String::new(),
             note: String::new(),
@@ -272,6 +270,7 @@ pub fn pick(env: &Env, path: &Path, size: u64) -> Result<Item, String> {
         selected: true,
         command: None,
         parts: Vec::new(),
+        snapshot: crate::snapshot::Snapshot::capture(path,meta.dev).ok(),
     };
     check_pick(env, &item)?;
     Ok(item)
@@ -309,7 +308,8 @@ fn remove_as(env: &Env, item: &Item, fate: Fate, progress: &Progress) -> Result<
             Ok(())
         }
         Fate::Delete => {
-            platform::delete(&item.path, item.dev, progress).map_err(explain)?;
+            let snapshot=item.snapshot.as_ref().ok_or("Missing reviewed inventory")?;
+            platform::delete(&item.path, item.dev, snapshot, progress).map_err(explain)?;
             if item.layer == Layer::Trash {
                 platform::forget(env, &item.path);
             }
@@ -380,9 +380,10 @@ pub fn check(env: &Env, item: &Item) -> Result<(), String> {
     if (meta.dev, meta.ino) != (item.dev, item.ino) || meta.is_dir != item.is_dir {
         return Err("It was replaced after the scan".into());
     }
-    if !item.is_dir && meta.modified != item.modified {
+    if meta.modified != item.modified {
         return Err("It changed after the scan".into());
     }
+    if !item.snapshot.as_ref().is_some_and(|s| s.verifies(path,item.dev)) { return Err("Contents changed or could not be verified after the scan; please refresh".into()); }
     let home = sys::identify(&env.home).map_err(explain)?;
     if meta.dev != home.dev {
         return Err("It is on another disk".into());

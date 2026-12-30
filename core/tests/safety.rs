@@ -89,6 +89,7 @@ impl Home {
             selected: true,
             command: None,
             parts: Vec::new(),
+            snapshot: None,
         }
     }
 }
@@ -251,7 +252,8 @@ fn never_follows_links() {
     assert_eq!(report.items.len(), 1);
     let (gone, progress) = home.clean(&report.items);
     assert_eq!(gone, [home.path(".cache/app")]);
-    assert!(progress.freed.load(Ordering::Relaxed) >= 600 * 1024);
+    assert_eq!(progress.freed.load(Ordering::Relaxed), 0);
+    assert!(progress.trashed.load(Ordering::Relaxed) >= 600 * 1024);
     assert!(!home.path(".cache/app").exists());
     assert!(precious.exists());
     assert!(far.exists());
@@ -507,4 +509,26 @@ fn removes_only_what_was_picked_in_the_map() {
     assert!(clean::run_picks(&home.env, &[pick], true, &progress).is_empty());
     assert!(kept.exists());
     assert_eq!(progress.skipped.lock().unwrap().len(), 1);
+}
+
+
+#[test]
+fn refuses_new_or_changed_nested_entries_after_scan_even_if_root_time_is_unchanged() {
+    let home=Home::new();
+    let old=home.file(".cache/app/sub/old",600,30);
+    let report=home.scan();
+    let new=home.file(".cache/app/sub/new",32,1);
+    assert!(home.clean(&report.items).0.is_empty());
+    assert!(old.exists() && new.exists());
+}
+#[test]
+fn refuses_new_trash_contents_and_keeps_reviewed_files() {
+    let home=Home::new();
+    let old=home.file(".local/share/Trash/files/dir/sub/old",600,50);
+    age(&home.path(".local/share/Trash/files/dir"),50);
+    let report=home.scan();
+    assert!(report.items.iter().any(|i|i.layer==Layer::Trash));
+    let new=home.file(".local/share/Trash/files/dir/sub/new",32,1);
+    assert!(home.clean(&report.items).0.is_empty());
+    assert!(old.exists() && new.exists());
 }

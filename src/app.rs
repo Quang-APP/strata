@@ -179,12 +179,15 @@ pub struct Strata {
     sampled: Instant,
     cpu_name: SharedString,
     sort: SortBy,
+    processes_cpu: Arc<Vec<Process>>,
+    processes_memory: Arc<Vec<Process>>,
+    memory_detail: Option<(Process,String)>,
     /// Seconds shown. It grows with the first minute of readings.
     span: Spring,
     clock: f32,
     sampling: Option<Task<()>>,
     ticking: bool,
-    ending: Option<(String, Ending)>,
+    ending: Option<(Process, Ending)>,
 
     /// The vitals fill the whole screen, for whoever is watching.
     staged: bool,
@@ -272,6 +275,9 @@ impl Strata {
             sampled: Instant::now(),
             cpu_name: "".into(),
             sort: SortBy::Cpu,
+            processes_cpu:Arc::new(Vec::new()),
+            processes_memory:Arc::new(Vec::new()),
+            memory_detail:None,
             span: Spring::calm(FIRST_SPAN, 0.01),
             clock: 0.0,
             sampling: None,
@@ -336,16 +342,18 @@ impl Strata {
                 report.items.extend(this.system.iter().flatten().cloned());
                 if this.refreshing {
                     // Keep the ticks as they are, also the ones changed in the meantime.
-                    let ticks: HashMap<&PathBuf, bool> = this
+                    let ticks: HashMap<&PathBuf, &Item> = this
                         .report
                         .items
                         .iter()
-                        .map(|item| (&item.path, item.selected))
+                        .map(|item| (&item.path, item))
                         .collect();
                     for item in &mut report.items {
-                        if let Some(&selected) = ticks.get(&item.path) {
-                            item.selected = selected;
-                        }
+                        if let Some(&old) = ticks.get(&item.path) {
+                            let same=old.dev==item.dev&&old.ino==item.ino&&old.modified==item.modified&&old.is_dir==item.is_dir&&old.snapshot.is_some()&&old.snapshot==item.snapshot;
+                            item.selected = same && old.selected;
+                            if !same && old.selected { item.note.push_str(" · Changed since your selection; review again"); }
+                        } else { item.selected=false; }
                     }
                 }
                 this.scanning = false;
@@ -492,7 +500,18 @@ impl Strata {
                 let name: SharedString = back.cpu_name.clone().into();
                 sampler = Some(back);
                 let alive = this.update(cx, |this, cx| {
+                    if this.view != View::Vitals { return; }
                     this.cpu_name = name;
+                    let mut cpu=sample.processes.clone();
+                    let mut mem=cpu.clone();
+                    let stable=|a:&Process,b:&Process|a.name.cmp(&b.name).then_with(||a.members.first().map(|m|m.pid).cmp(&b.members.first().map(|m|m.pid)));
+                    cpu.sort_by(|a,b|b.cpu.total_cmp(&a.cpu).then_with(||b.memory.cmp(&a.memory)).then_with(||stable(a,b)));
+                    mem.sort_by(|a,b|b.memory.cmp(&a.memory).then_with(||stable(a,b)));
+                    if this.memory_detail.as_ref().is_some_and(|(reviewed,_)|!sample.processes.iter().any(|p|reviewed.same_group(p))){
+                        this.memory_detail=None;
+                    }
+                    this.processes_cpu=Arc::new(cpu);
+                    this.processes_memory=Arc::new(mem);
                     this.samples.push_back(sample);
                     while this.samples.len() > HISTORY + 1 {
                         this.samples.pop_front();
@@ -588,7 +607,7 @@ impl Strata {
         let on = self.tick_of(layer) != Tick::On;
         for item in &mut self.report.items {
             if item.layer as usize == layer {
-                item.selected = on;
+                item.selected = on && (item.snapshot.is_some() || (!item.parts.is_empty() && item.parts.iter().all(|part|part.snapshot.is_some())));
             }
         }
         self.outcome = None;
@@ -601,7 +620,7 @@ impl Strata {
             return;
         }
         if let Some(item) = self.report.items.get_mut(ix) {
-            item.selected = !item.selected && item.layer.fate() != Fate::Locked;
+            item.selected = !item.selected && item.layer.fate() != Fate::Locked && (item.snapshot.is_some() || (!item.parts.is_empty() && item.parts.iter().all(|part|part.snapshot.is_some())));
             self.outcome = None;
             self.recount();
             cx.notify();
@@ -618,6 +637,9 @@ impl Strata {
         if view == View::Vitals {
             if before != view {
                 self.samples.clear();
+                self.processes_cpu=Arc::new(Vec::new());
+                self.processes_memory=Arc::new(Vec::new());
+                self.memory_detail=None;
                 self.span.jump(FIRST_SPAN);
             }
             self.start_sampling(cx);
@@ -653,12 +675,12 @@ impl Strata {
     }
 
     fn end(&mut self, process: &Process, force: bool, cx: &mut Context<Self>) {
-        let name = process.name.clone();
+        let reviewed = process.clone();
         let stage = match end::end(process, force) {
             Ok(_) => Ending::Closing(Instant::now()),
             Err(reason) => Ending::Refused(reason.into()),
         };
-        self.ending = Some((name, stage));
+        self.ending = Some((reviewed, stage));
         cx.notify();
     }
 
@@ -803,6 +825,9 @@ impl Strata {
         // The readings stay until the last of their screen is out of sight.
         if self.view != View::Vitals && !self.samples.is_empty() && self.weight(View::Vitals) == 0.0 {
             self.samples.clear();
+            self.processes_cpu=Arc::new(Vec::new());
+            self.processes_memory=Arc::new(Vec::new());
+            self.memory_detail=None;
         }
         if self.weight(View::Map) > 0.0 {
             moving |= self.map.step(dt, still, width, height);
@@ -1096,6 +1121,7 @@ impl Strata {
             "escape" => {
                 match self.view {
                     _ if self.confirming => self.confirming = false,
+                    View::Vitals if self.ending.as_ref().is_some_and(|(_,stage)|matches!(stage,Ending::Asking)) => self.ending=None,
                     View::Disk => self.panel = None,
                     View::Map => self.leave_map(cx),
                     View::Vitals if self.staged => self.set_stage(false, window, cx),
@@ -1829,6 +1855,7 @@ impl Strata {
             .map(|outcome| outcome.skipped.clone())
             .unwrap_or_default();
         let palette = *colors;
+        let row_width=(self.side.width-48.0).max(200.0);
         div()
             .flex()
             .flex_col()
@@ -1846,15 +1873,15 @@ impl Strata {
                     range
                         .map(|ix| {
                             div()
-                                .h(px(52.0))
+                                .h(px(85.0))
+                                .w_full()
                                 .px(px(24.0))
                                 .flex()
                                 .items_center()
-                                .child(two_lines(
-                                    skipped[ix].name.clone(),
-                                    skipped[ix].reason.clone(),
-                                    &palette,
-                                ))
+                                .child(div().w(px(row_width)).min_w_0().flex().flex_col().gap(px(3.0))
+                                    .child(div().text_size(px(14.0)).truncate().child(skipped[ix].name.clone()))
+                                    .child(div().text_size(px(12.5)).line_height(px(17.0)).line_clamp(3)
+                                        .text_color(palette.muted.alpha(1.0)).child(skipped[ix].reason.clone())))
                         })
                         .collect::<Vec<_>>()
                 }), colors, cx)
@@ -1903,7 +1930,7 @@ impl Strata {
                     ),
             );
         }
-        let to_trash = self.ticked[Layer::Downloads as usize] + self.ticked[Layer::Large as usize];
+        let to_trash: u64 = Layer::ALL.iter().filter(|layer| layer.fate()==Fate::Trash).map(|layer| self.ticked[*layer as usize]).sum();
         let note = if to_trash > 0 {
             format!("Files moved to {BIN} free their space once you empty it.")
         } else if cfg!(windows) {
@@ -2223,15 +2250,7 @@ impl Strata {
                     }))
                     .child(label)
             };
-        let mut processes = sample.map_or_else(Vec::new, |sample| sample.processes.clone());
-        match self.sort {
-            SortBy::Cpu => processes.sort_by(|a, b| {
-                b.cpu
-                    .total_cmp(&a.cpu)
-                    .then_with(|| b.memory.cmp(&a.memory))
-            }),
-            SortBy::Memory => processes.sort_by(|a, b| b.memory.cmp(&a.memory)),
-        }
+        let processes=match self.sort { SortBy::Cpu=>self.processes_cpu.clone(),SortBy::Memory=>self.processes_memory.clone() };
         let total = sample.map_or(1, |sample| sample.memory.total.max(1));
         let largest = processes.first().map_or(1.0, |first| self.share_of(first, total)).max(0.02);
         let count = processes.len();
@@ -2267,7 +2286,7 @@ impl Strata {
                             .text_color(colors.muted.alpha(1.0))
                             .child(match sample {
                                 Some(sample) => format!(
-                                    "{} running, grouped by app",
+                                    "{} running, verified app groups",
                                     format::count(sample.process_count as u64)
                                 ),
                                 None => "Taking the first reading".into(),
@@ -2281,8 +2300,14 @@ impl Strata {
                             .rounded(px(7.0))
                             .bg(colors.well.alpha(1.0))
                             .child(choice("sort-cpu", "CPU", SortBy::Cpu, cx))
-                            .child(choice("sort-memory", "Memory", SortBy::Memory, cx)),
-                    ),
+                            .child(choice("sort-memory", "Memory · RSS", SortBy::Memory, cx)),
+                    )
+                    .when(self.sort==SortBy::Memory, |p| p.child(
+                        div().h(px(44.0)).flex().flex_col().gap(px(3.0)).pb(px(8.0)).text_size(px(12.0))
+                            .child(div().text_color(colors.muted.alpha(1.0)).child("RSS may count shared memory twice."))
+                            .child(div().min_w_0().truncate().child(self.memory_detail.as_ref().map_or_else(
+                                ||"Select a process to measure PSS.".into(),
+                                |(process,detail)|format!("{detail} · {}",process.name)))))) ,
             )
             .child(self.listed("processes-bar", 0, list, colors, cx))
     }
@@ -2301,15 +2326,28 @@ impl Strata {
             SortBy::Cpu => colors.heat(process.cpu * 2.0),
             SortBy::Memory => colors.water,
         };
-        if let Some((name, ending)) = &self.ending
-            && *name == process.name
+        if let Some((reviewed, ending)) = &self.ending
+            && !matches!(ending, Ending::Asking)
+            && reviewed.same_group(process)
         {
-            return self.ending_row(process, ending, colors, cx).into_any_element();
+            return self.ending_row(reviewed, ending, colors, cx).into_any_element();
         }
         let group: SharedString = format!("process-{ix}").into();
-        let name = process.name.clone();
-        div()
+        let reviewed = process.clone();
+        let memory_review=process.clone();
+        let memory_click=cfg!(target_os="linux") && self.sort==SortBy::Memory && process.identity.is_some();
+        let memory_selected=memory_click && self.memory_detail.as_ref().is_some_and(|(reviewed,_)|reviewed.same_group(process));
+        let hover_ink=colors.ink;
+        let can_review=end::review_refusal(process).is_none();
+        div().id(("process-row",ix))
             .group(group.clone())
+            .when(memory_click, |row| row.role(Role::Button)
+                .aria_label(format!("Read proportional memory for {}",process.name))
+                .tab_index(0)
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |style|style.bg(hover_ink.alpha(0.06)))
+                .on_click(cx.listener(move |this,_,_,cx| this.read_process_memory(memory_review.clone(),cx))))
+            .when(memory_selected, |row|row.bg(colors.ink.alpha(0.06)))
             .relative()
             .w_full()
             .px(px(24.0))
@@ -2339,14 +2377,16 @@ impl Strata {
                 div()
                     .flex_none()
                     .invisible()
-                    .group_hover(group, |style| style.visible())
+                    .when(can_review, |row|row.group_hover(group, |style| style.visible()))
                     .child(
                         quiet(button(("end", ix), "End"), colors)
                             .h(px(28.0))
                             .px(px(12.0))
                             .text_size(px(12.5))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.ending = Some((name.clone(), Ending::Asking));
+                                cx.stop_propagation();
+                                if !can_review {return;}
+                                this.ending = Some((reviewed.clone(), Ending::Asking));
                                 cx.notify();
                             })),
                     ),
@@ -2368,6 +2408,26 @@ impl Strata {
             .into_any_element()
     }
 
+    fn read_process_memory(&mut self, process:Process, cx:&mut Context<Self>) {
+        if self.memory_detail.as_ref().is_some_and(|(reviewed,detail)|reviewed.same_group(&process)&&detail=="Reading…"){return;}
+        self.memory_detail=Some((process.clone(),"Reading…".into()));
+        cx.notify();
+        cx.spawn(async move |this,cx| {
+            let target=process.clone();
+            let detail=cx.background_executor().spawn(async move {
+                #[cfg(target_os="linux")] { match vitals::proportional_memory(&target) {
+                    Ok((pss,uss))=>format!("PSS {} · private {}",format::memory(pss),format::memory(uss)),
+                    Err(_)=>"Unavailable or process changed".into(),
+                }}
+                #[cfg(not(target_os="linux"))] {let _=target; "Unavailable".into()}
+            }).await;
+            let _=this.update(cx,|this,cx| {
+                if this.memory_detail.as_ref().is_some_and(|(reviewed,_)|reviewed.same_group(&process)){
+                    this.memory_detail=Some((process,detail)); cx.notify();
+                }
+            });
+        }).detach();
+    }
     fn share_of(&self, process: &Process, total: u64) -> f32 {
         match self.sort {
             SortBy::Cpu => process.cpu,
@@ -2375,6 +2435,28 @@ impl Strata {
         }
     }
 
+    /// Review a frozen process group in an overlay. The list below doesn't
+    /// move and a fresh sample cannot silently expand the confirmed target.
+    fn process_confirmation(&self, height:f32, colors:&Palette,cx:&mut Context<Self>)->Option<Div> {
+        let (process,Ending::Asking)=self.ending.as_ref()? else{return None};
+        let reviewed=process.clone();
+        let pids=process.members.iter().map(|m|m.pid.to_string()).collect::<Vec<_>>().join(", ");
+        let executable=process.description();
+        Some(sheet_scrim(1.0).on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx|{
+            this.ending=None;cx.notify();
+        })).child(sheet_card(1.0,height,colors)
+            .child(div().font_family(DISPLAY).text_size(px(28.0)).line_height(px(34.0)).child("End process?"))
+            .child(div().pt(px(8.0)).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(process.name.clone()))
+            .child(div().id("end-review").max_h(px(160.0)).overflow_y_scroll().pt(px(10.0)).pb(px(8.0))
+                .child(div().text_size(px(12.0)).text_color(colors.muted.alpha(1.0)).child("Executable"))
+                .child(div().text_size(px(13.0)).line_height(px(19.0)).child(executable))
+                .child(div().pt(px(8.0)).text_size(px(12.0)).text_color(colors.muted.alpha(1.0)).child(format!("Reviewed PIDs ({})",process.members.len())))
+                .child(div().text_size(px(13.0)).line_height(px(19.0)).child(pids)))
+            .child(div().pt(px(8.0)).pb(px(18.0)).text_size(px(13.5)).text_color(colors.muted.alpha(1.0)).child("Unsaved work may be lost. Only the reviewed process identities will be signalled."))
+            .child(div().flex().gap(px(10.0))
+                .child(quiet(button("process-keep","Keep"),colors).flex_1().on_click(cx.listener(|this,_,_,cx|{this.ending=None;cx.notify();})))
+                .child(solid(button("process-end","End"),colors).flex_1().on_click(cx.listener(move |this,_,_,cx|this.end(&reviewed,false,cx)))))))
+    }
     /// A row whose app is being ended: a question, then what came of it.
     fn ending_row(&self, process: &Process, ending: &Ending, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let small = |button: Stateful<Div>| button.h(px(28.0)).px(px(12.0)).text_size(px(12.5));
@@ -2395,7 +2477,7 @@ impl Strata {
         };
         match ending {
             Ending::Asking => row
-                .child(text(format!("End {}? Unsaved work in it may be lost.", process.name)))
+                .child(text(format!("End {}? Unsaved work may be lost.", process.name)))
                 // Where the first button was, a second click by accident does no harm.
                 .child(drop("Keep", cx))
                 .child(strike("End", false, cx)),
@@ -2610,6 +2692,7 @@ impl Render for Strata {
                 root.child(self.confirm_sheet(height, &colors, cx))
             })
             .when(self.view == View::Map, |root| root.children(self.map_sheet(height, &colors, cx)))
+            .when(self.view == View::Vitals, |root|root.children(self.process_confirmation(height,&colors,cx)))
             .children(self.hold(cx))
             .when(!staged, |root| root.children(self.resize_edges(window)))
             .when(own_frame && !staged, |root| {

@@ -113,7 +113,7 @@ pub fn explain(error: io::Error) -> String {
 /// Removes `path` for good, and everything in it if it is a folder on the disk `dev`.
 ///
 /// What another program has open stays, and the rest still goes. The error then says so.
-pub fn delete(path: &Path, dev: u64, progress: &Progress) -> io::Result<()> {
+pub fn delete(path: &Path, dev: u64, snapshot:&crate::snapshot::Snapshot, progress: &Progress) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("It has no parent folder"))?;
@@ -126,7 +126,7 @@ pub fn delete(path: &Path, dev: u64, progress: &Progress) -> io::Result<()> {
     if sys::inspect(&pinned)?.1 || !is_same(&sys::real_path(parent)?, parent) {
         return Err(io::Error::other("A folder on the way there is now a link"));
     }
-    empty_out(path, dev, progress)
+    empty_out(path, dev, snapshot, progress)
 }
 
 fn is_same(a: &Path, b: &Path) -> bool {
@@ -191,7 +191,7 @@ enum Task {
     Remove { from: Arc<Folder>, files: Vec<(OsString, u64)> },
 }
 
-fn empty_out(path: &Path, dev: u64, progress: &Progress) -> io::Result<()> {
+fn empty_out(path: &Path, dev: u64, snapshot:&crate::snapshot::Snapshot, progress: &Progress) -> io::Result<()> {
     // Stands for the folder that `path` is in. That one stays, so it has no handle here.
     let top = Arc::new(Folder { left: AtomicUsize::new(1), ..Folder::default() });
     let crew = Crew::new(vec![Task::Empty { path: path.to_path_buf(), above: top.clone(), depth: 0 }]);
@@ -199,7 +199,7 @@ fn empty_out(path: &Path, dev: u64, progress: &Progress) -> io::Result<()> {
     std::thread::scope(|scope| {
         let mut done = 0;
         crew.work(&progress.cancel, |task, found| {
-            do_task(task, dev, progress, found);
+            do_task(task, dev, path, snapshot, progress, found);
             done += 1;
             if done != SMALL_JOB || found.is_empty() {
                 return;
@@ -207,7 +207,7 @@ fn empty_out(path: &Path, dev: u64, progress: &Progress) -> io::Result<()> {
             for _ in 0..helpers.hire() {
                 let _ = std::thread::Builder::new().stack_size(256 << 10).spawn_scoped(scope, || {
                     crew::step_back();
-                    crew.work(&progress.cancel, |task, found| do_task(task, dev, progress, found));
+                    crew.work(&progress.cancel, |task, found| do_task(task, dev, path, snapshot, progress, found));
                 });
             }
         });
@@ -242,16 +242,16 @@ impl Drop for Helpers {
     }
 }
 
-fn do_task(task: Task, dev: u64, progress: &Progress, found: &mut Vec<Task>) {
+fn do_task(task: Task, dev: u64, root:&Path, snapshot:&crate::snapshot::Snapshot, progress: &Progress, found: &mut Vec<Task>) {
     match task {
         Task::Empty { path, above, depth } => {
-            match empty(path, &above, dev, depth, progress, found) {
+            match empty(path, &above, dev, root, snapshot, depth, progress, found) {
                 Ok(()) => {}
                 Err(error) if depth > 0 && error.kind() == io::ErrorKind::NotFound => above.ends(Ok(())),
                 Err(error) => above.ends(Err(error)),
             }
         }
-        Task::Remove { from, files } => from.ends(remove_files(&from.path, &files, progress)),
+        Task::Remove { from, files } => from.ends(remove_files(&from.path, &files, root, snapshot, progress)),
     }
 }
 
@@ -261,6 +261,8 @@ fn empty(
     path: PathBuf,
     above: &Arc<Folder>,
     dev: u64,
+    root:&Path,
+    snapshot:&crate::snapshot::Snapshot,
     depth: usize,
     progress: &Progress,
     found: &mut Vec<Task>,
@@ -270,6 +272,9 @@ fn empty(
     }
     let file = sys::open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0, SHARE_PINNED)?;
     let (meta, link) = sys::inspect(&file)?;
+    let relative=path.strip_prefix(root).map_err(io::Error::other)?;
+    let expected=snapshot.get(relative).ok_or_else(||io::Error::other("New entry appeared after approval"))?;
+    if link||meta.dev!=expected.dev||meta.ino!=expected.ino||crate::snapshot::Stamp::read(&path)?!=*expected{return Err(io::Error::other("Entry changed since approval"));}
     if meta.dev != dev {
         return Err(io::Error::other("Another disk is mounted inside it"));
     }
@@ -292,6 +297,7 @@ fn empty(
     });
     let mut files = Vec::new();
     for entry in entries {
+        if snapshot.get(&folder.path.join(&entry.name).strip_prefix(root).map_err(io::Error::other)?).is_none(){folder.fails(io::Error::other("New entry appeared after approval"));continue}
         if entry.is_dir {
             folder.left.fetch_add(1, Relaxed);
             let (path, above) = (folder.path.join(&entry.name), folder.clone());
@@ -305,20 +311,23 @@ fn empty(
         folder.left.fetch_add(1, Relaxed);
         found.push(Task::Remove { from: folder.clone(), files: files.split_off(files.len() - STRIDE) });
     }
-    folder.ends(remove_files(&folder.path, &files, progress));
+    folder.ends(remove_files(&folder.path, &files, root, snapshot, progress));
     Ok(())
 }
 
 /// The folder they are in is held open, so each path still leads where it did. A name that
 /// became something else goes as what it is now: a link by itself, and a folder only if it is empty.
-fn remove_files(folder: &Path, files: &[(OsString, u64)], progress: &Progress) -> io::Result<()> {
+fn remove_files(folder: &Path, files: &[(OsString, u64)], root:&Path, snapshot:&crate::snapshot::Snapshot, progress: &Progress) -> io::Result<()> {
     let mut result = Ok(());
     for (name, size) in files {
         if progress.cancel.load(Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let path = folder.join(name);
-        let removed = sys::open(&path, DELETE.0, SHARE_ALL).and_then(|file| {
+        let removed = sys::open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0, SHARE_PINNED).and_then(|file| {
+            let expected=snapshot.get(path.strip_prefix(root).map_err(io::Error::other)?).ok_or_else(||io::Error::other("New entry appeared after approval"))?;
+            let (meta,link)=sys::inspect(&file)?;
+            if link||meta.dev!=expected.dev||meta.ino!=expected.ino||crate::snapshot::Stamp::read(&path)?!=*expected{return Err(io::Error::other("Entry changed since approval"));}
             let alone = *size < WORTH_ASKING || sys::names(&file).is_ok_and(|names| names <= 1);
             dispose(&file, &path)?;
             Ok(if alone { *size } else { 0 })
@@ -373,19 +382,6 @@ fn dispose(file: &OwnedHandle, path: &Path) -> io::Result<()> {
         let Err(error) = set(false) else {
             return Ok(());
         };
-        let attributes = sys::attributes(path);
-        if error.code() == ERROR_ACCESS_DENIED.to_hresult()
-            && attributes & FILE_ATTRIBUTE_READONLY.0 != 0
-        {
-            // Go marks its module cache read-only.
-            let _ = SetFileAttributesW(
-                PCWSTR(sys::wide(path).as_ptr()),
-                FILE_FLAGS_AND_ATTRIBUTES(attributes & !FILE_ATTRIBUTE_READONLY.0),
-            );
-            if set(false).is_ok() {
-                return Ok(());
-            }
-        }
         Err(io::Error::from_raw_os_error(
             (error.code().0 as u32 & 0xffff) as i32,
         ))

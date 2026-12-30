@@ -230,6 +230,7 @@ impl Sampler {
             };
             self.names.insert(pid, name.clone());
             let group = groups.entry(name.clone()).or_insert_with(|| Process {
+                    identity: None,
                 name,
                 count: 0,
                 members: Vec::new(),

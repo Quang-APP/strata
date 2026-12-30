@@ -333,6 +333,7 @@ impl Sampler {
                 after.insert(info.pid, ticks);
                 let name = tidy_process_name(&name);
                 let group = groups.entry(name.clone()).or_insert_with(|| Process {
+                    identity: None,
                     name,
                     count: 0,
                     members: Vec::new(),

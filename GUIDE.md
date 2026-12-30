@@ -60,9 +60,9 @@ Thanh bên ở Disk, Vitals và Tools: kéo mép trái để rộng hoặc hẹp
 | Công cụ | Làm gì |
 |---|---|
 | Duplicates | Tìm file trên 1 MB giống nhau từng byte trong thư mục cá nhân. Bản thừa vào Trash, luôn giữ lại một bản |
-| Apps | Danh sách app kèm icon. Gỡ app bằng chính trình gỡ của nó, rồi dọn phần để lại trong thư mục home vào Trash |
+| Apps | Danh sách app kèm icon. Gỡ bằng trình quản lý gói thích hợp; dữ liệu và cài đặt được giữ mặc định |
 | Startup | Bật, tắt app khởi động cùng máy |
-| Autopilot | Tự dọn hằng tuần, hằng tháng hoặc khi ổ gần đầy. Icon ở khay và cảnh báo. Mặc định tắt hết |
+| Autopilot | Linux: chỉ tự dọn Trash cũ nếu bật rõ ràng và kiểm tra được an toàn. Cache và build cần duyệt thủ công. |
 | History | Đã dọn gì, lúc nào, tổng cộng bao nhiêu |
 | Disk health | Tuổi thọ, nhiệt độ và lời cảnh báo của từng ổ |
 
@@ -71,9 +71,9 @@ Thanh bên ở Disk, Vitals và Tools: kéo mép trái để rộng hoặc hẹp
 | Tầng | Khi dọn |
 |---|---|
 | Trash, Recycle Bin | Xóa hẳn. Tick sẵn file bỏ quá 30 ngày |
-| App caches, file tạm | Xóa hẳn. Tick sẵn |
-| Package caches (npm, Cargo, Composer, pip...) | Xóa hẳn. Tick sẵn, trừ thứ tải lại lâu |
-| Build output (`node_modules`, `target`, `vendor`...) | Xóa hẳn. Tick sẵn dự án không đụng tới 30 ngày |
+| App caches, file tạm | Chuyển vào Trash. Tick sẵn nếu đã kiểm tra được |
+| Package caches (npm, Cargo, Composer, pip...) | Chuyển vào Trash. Tick sẵn, trừ thứ tải lại lâu và thứ chưa kiểm tra được |
+| Build output (`node_modules`, `target`, `vendor`...) | Chuyển vào Trash. Tick sẵn dự án không đụng tới 30 ngày nếu đã kiểm tra được |
 | System caches | Chỉ đo. Có nút chép lệnh để bạn tự chạy |
 | Old downloads (60 ngày), Large files (100 MB) | Chuyển vào Trash. Không tick sẵn |
 
@@ -90,7 +90,7 @@ Nên đóng trình duyệt và các app đang mở trước khi dọn cache củ
 Mọi việc xóa nằm trong `core/src/clean.rs`. Trước khi xóa từng mục, app kiểm tra lại:
 
 - nằm trong thư mục home, trên cùng ổ đĩa, thuộc về bạn, và không đi qua link nào;
-- đúng là file hoặc thư mục đã quét, chưa bị thay hay sửa;
+- đúng là file hoặc thư mục đã quét, toàn bộ nội dung chưa bị thay hay sửa; nếu không xác minh được, giữ lại;
 - không phải `Documents`, `Pictures`, `.ssh`, `.git`... và không chứa chúng, không nằm trên OneDrive hay iCloud;
 - thư mục build vẫn có file dự án bên cạnh, và git không theo dõi gì bên trong.
 
@@ -99,14 +99,18 @@ Thêm cho các công cụ mới:
 - Map chỉ xóa trong thư mục home, trừ thư mục được bảo vệ, thư mục đồng bộ và phần của app đã cài. Mặc định là chuyển
   vào Trash. Muốn xóa hẳn thì phải bấm xác nhận thêm lần nữa.
 - Duplicates so từng byte với bản được giữ ngay trước khi chuyển bản thừa vào Trash.
-- Apps chỉ tìm thư mục trùng đúng tên app. Trên Linux, Strata chạy với quyền người dùng bình thường. APT và Snap
-  chỉ nâng quyền cho lệnh gỡ cài đặt qua hộp thoại Polkit của hệ điều hành. Flatpak cài cho người dùng không cần
-  quyền quản trị; bản cài hệ thống tự hỏi quyền qua Polkit. Strata không đọc hoặc lưu mật khẩu.
-- Strata cho xem gói APT đi kèm trước khi gỡ, kiểm tra lại ngay trước khi xin quyền, và từ chối nếu kế hoạch thay đổi
-  hoặc có gói thiết yếu, được bảo vệ, hoặc phần cần thiết của desktop. Nếu hộp thoại xin quyền không mở hoặc quyền
-  bị từ chối, có thể sao chép lệnh để tự kiểm tra và xác nhận trong terminal. Hủy xác thực thì không dọn phần còn sót.
-- Autopilot chỉ dọn cache, cộng thêm Trash cũ và build cũ nếu bạn bật. Cache của app đang mở thì chờ lần sau.
-- End yêu cầu app tự đóng trước, sau đó mới cho ép tắt. App từ chối đụng tới tiến trình của hệ thống.
+- Apps chỉ tìm thư mục trùng đúng tên app. Trên Linux, Snap và Flatpak hệ thống dùng cơ chế quyền native.
+  APT bắt buộc xác nhận lại danh sách thật trong terminal có khóa quản lý gói; Strata chỉ cho chép lệnh,
+  không tự chạy APT với `-y`. Dữ liệu và cài đặt không được tick sẵn. AppImage và RPM chưa biết cách gỡ
+  được hiển thị để tự dùng trình gỡ thích hợp. Strata không đọc hoặc lưu mật khẩu.
+- Autopilot chỉ có thể dọn Trash cũ sau khi bật tùy chọn và kiểm tra được nội dung cũng như file mở/mmap
+  trên Linux; không thể loại trừ hoạt động thì giữ lại. Cache, build output hoặc nền tảng không kiểm tra được
+  đều cần duyệt thủ công.
+- End trên Linux xác nhận executable và PID đã duyệt, kiểm tra chủ sở hữu, thời điểm bắt đầu, nhóm app,
+  dùng pidfd; không xác minh được thì không phát tín hiệu. RSS có thể đếm trùng vùng nhớ dùng chung;
+  PSS và bộ nhớ riêng chỉ đọc khi chọn một tiến trình trong chế độ Memory.
+- Trước khi xóa hẳn, Strata kiểm tra danh sách nội dung đã duyệt, không đi theo link và không xóa phần mới
+  xuất hiện. Không có cam kết chống mọi trường hợp tấn công đồng thời đổi tên file trên Unix.
 
 ## App ghi gì vào máy
 
@@ -131,7 +135,7 @@ Tự đo: `STRATA_TRACE=1 strata` in ra thời gian mở.
 
 ## Build từ mã nguồn
 
-Cần Rust 1.97 trở lên. Linux cần thêm `clang` hoặc `gcc`, `libxkbcommon-x11-dev`, `libxcb1-dev`.
+Cần Rust 1.100 trở lên (GPUI dùng trim_prefix; CI chạy Rust stable). Linux cần thêm `clang` hoặc `gcc`, `libxkbcommon-x11-dev`, `libxcb1-dev`.
 
 ```sh
 cargo build --release            # target/release/strata

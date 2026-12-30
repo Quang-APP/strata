@@ -367,6 +367,7 @@ fn item(copy: &Copy, size: u64) -> Item {
         selected: true,
         command: None,
         parts: Vec::new(),
+        snapshot: crate::snapshot::Snapshot::capture(&copy.path,copy.dev).ok(),
     }
 }
 
@@ -384,6 +385,7 @@ pub fn remove(env: &Env, groups: &[Group], progress: &clean::Progress) -> Vec<Pa
         });
         for copy in group.copies.iter().filter(|copy| copy.ticked) {
             if progress.cancel.load(Relaxed) {
+                progress.finished.store(true,Relaxed);
                 return gone;
             }
             let item = item(copy, group.size);
@@ -393,6 +395,7 @@ pub fn remove(env: &Env, groups: &[Group], progress: &clean::Progress) -> Vec<Pa
             });
             if same {
                 gone.extend(clean::run(env, &[item], progress));
+                progress.finished.store(false,Relaxed);
             } else {
                 progress.items_done.fetch_add(1, Relaxed);
                 progress.skipped.lock().unwrap().push(clean::Skipped {
@@ -402,6 +405,7 @@ pub fn remove(env: &Env, groups: &[Group], progress: &clean::Progress) -> Vec<Pa
             }
         }
     }
+    progress.finished.store(true,Relaxed);
     gone
 }
 
