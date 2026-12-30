@@ -1,10 +1,11 @@
 //! Linker options that shrink the release binary, and the icon and manifest for Windows. They
 //! apply to `strata` alone.
 
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=Cargo.toml");
     let var = |key: &str| env::var(key).unwrap_or_default();
     let root = PathBuf::from(var("CARGO_MANIFEST_DIR"));
     let release = var("PROFILE") == "release";
@@ -36,7 +37,22 @@ fn main() {
 fn embed_resources(root: &std::path::Path, gnu: bool, release: bool) {
     let folder = root.join("packaging/windows");
     println!("cargo::rerun-if-changed={}", folder.display());
+    println!("cargo::rerun-if-env-changed=STRATA_RC");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // Keep all four VERSIONINFO fields tied to the package version; never
+    // maintain a second release version in the checked-in RC file.
+    let package_version = env::var("CARGO_PKG_VERSION").expect("Cargo package version");
+    let version_component = |key| {
+        env::var(key).expect("Cargo version component").parse::<u16>()
+            .expect("Windows VERSIONINFO version components must fit in 16 bits")
+    };
+    let major = version_component("CARGO_PKG_VERSION_MAJOR");
+    let minor = version_component("CARGO_PKG_VERSION_MINOR");
+    let patch = version_component("CARGO_PKG_VERSION_PATCH");
+    fs::write(
+        out.join("strata-version.h"),
+        format!("#define STRATA_VERSION_NUM {major},{minor},{patch},0\n#define STRATA_VERSION_TEXT \"{package_version}\"\n"),
+    ).expect("write Windows version resource header");
     let (program, object, arguments): (_, _, &[&str]) = if gnu {
         (
             "x86_64-w64-mingw32-windres",
@@ -50,9 +66,9 @@ fn embed_resources(root: &std::path::Path, gnu: bool, release: bool) {
     let mut command = Command::new(env::var("STRATA_RC").unwrap_or(program.into()));
     command.current_dir(&folder);
     if gnu {
-        command.arg(&source).args(arguments).arg(&object);
+        command.arg("-I").arg(&out).arg(&source).args(arguments).arg(&object);
     } else {
-        command.args(arguments).arg(&object).arg(&source);
+        command.arg("/I").arg(&out).args(arguments).arg(&object).arg(&source);
     }
     match command.status() {
         Ok(status) if status.success() => {

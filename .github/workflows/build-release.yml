@@ -136,7 +136,15 @@ jobs:
           Copy-Item 'target\x86_64-pc-windows-msvc\release\strata.exe' (Join-Path $stage 'strata.exe')
           Copy-Item LICENSE,README.md -Destination $stage
           Copy-Item 'assets\fonts\*OFL.txt' (Join-Path $stage 'fonts')
-          if ((Get-Item (Join-Path $stage 'strata.exe')).VersionInfo.ProductVersion -ne $version) { throw 'Windows embedded version resources are missing or stale' }
+          $resource = (Get-Item (Join-Path $stage 'strata.exe')).VersionInfo
+          $numeric = [version]$version
+          if ($resource.ProductVersion -ne $version -or $resource.FileVersion -ne $version -or
+              $resource.ProductMajorPart -ne $numeric.Major -or $resource.ProductMinorPart -ne $numeric.Minor -or
+              $resource.ProductBuildPart -ne $numeric.Build -or $resource.ProductPrivatePart -ne 0 -or
+              $resource.FileMajorPart -ne $numeric.Major -or $resource.FileMinorPart -ne $numeric.Minor -or
+              $resource.FileBuildPart -ne $numeric.Build -or $resource.FilePrivatePart -ne 0) {
+            throw "Windows embedded version resources are missing or stale: expected $version, file=$($resource.FileVersion), product=$($resource.ProductVersion)"
+          }
           & $env:STRATA_ISCC "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$output" 'packaging\windows\strata.iss'
           if ($LASTEXITCODE -ne 0) { throw 'Setup compilation failed' }
           $setup = Join-Path $output "strata-$version-windows-x86_64-setup.exe"

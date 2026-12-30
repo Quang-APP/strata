@@ -1,10 +1,11 @@
 #pragma code_page(65001)
+#include <strata-version.h>
 1 ICON "strata.ico"
 1 24 "strata.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,2,8,0
-PRODUCTVERSION 0,2,8,0
+FILEVERSION STRATA_VERSION_NUM
+PRODUCTVERSION STRATA_VERSION_NUM
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -13,10 +14,10 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "Strata"
-            VALUE "FileVersion", "0.2.8"
+            VALUE "FileVersion", STRATA_VERSION_TEXT
             VALUE "OriginalFilename", "strata.exe"
             VALUE "ProductName", "Strata"
-            VALUE "ProductVersion", "0.2.8"
+            VALUE "ProductVersion", STRATA_VERSION_TEXT
         END
     END
     BLOCK "VarFileInfo"
