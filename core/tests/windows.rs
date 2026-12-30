@@ -560,3 +560,25 @@ fn adds_up_gpu_engines_like_task_manager() {
     assert_eq!(vitals::busiest_engine(&engines, luid), Some(0.42));
     assert_eq!(vitals::busiest_engine(&engines[3..], luid), None);
 }
+
+#[test]
+fn gpu_process_counters_have_safe_availability() {
+    use std::sync::atomic::AtomicU64;
+    let mut sampler = vitals::Sampler::new();
+    let mut reader = vitals::GpuReader::new(1);
+    let active = AtomicU64::new(1);
+    let first = sampler.sample().processes;
+    assert!(reader.read_if_due(&first, &active).is_some());
+    std::thread::sleep(Duration::from_millis(2100));
+    let groups = sampler.sample().processes;
+    let report = reader.read_if_due(&groups, &active).unwrap();
+    if report.status == vitals::GpuStatus::Unavailable {
+        assert!(report.rows.is_empty());
+    }
+    for row in &report.rows {
+        assert!(groups.iter().any(|p| p.same_group(&row.process)));
+        assert!(row.busy.is_none_or(|v| v.is_finite() && (0.0..=1.0).contains(&v)));
+    }
+    active.store(0, Ordering::Release);
+    assert!(reader.read_if_due(&groups, &active).is_none());
+}

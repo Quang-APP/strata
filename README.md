@@ -10,7 +10,7 @@ A visual disk cleaner and system monitor for Linux, Windows and macOS, built in 
 
 - Find and clear unnecessary files by storage layer.
 - Explore disk usage with an interactive treemap.
-- Monitor CPU, memory, GPU and other system activity.
+- Monitor CPU, memory and [GPU usage by app](docs/GPU-MONITOR.md), alongside other system activity.
 - Manage installed apps, duplicate files, startup and scheduled cleanup (Linux).
 
 ## Learn more

@@ -22,6 +22,19 @@ jobs:
         run: dbus-run-session -- cargo test --locked -p strata-core -j 2
       - name: Test search and uninstall UI state
         run: cargo test --locked --profile fast --bin strata -j 2
+      - name: Verify native GPU process panel and hidden-tab lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile fast --features demo -j 2
+          xvfb-run -a -s "-noreset -screen 0 1600x1000x24" bash tools/verify-gpu-panel.sh target/fast/strata dist/strata-gpu-native-qa
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strata-native-gpu-qa
+          path: dist/strata-gpu-native-qa/
+          if-no-files-found: warn
+          retention-days: 30
       - name: Build optimized app and package installer
         shell: bash
         run: |

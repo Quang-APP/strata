@@ -220,6 +220,7 @@ impl Strata {
                 self.side.processes = open;
                 self.ending = None;
                 self.save_side();
+                self.refresh_gpu_selection();
             }
             View::Tools => {
                 let last = self.tools.last();

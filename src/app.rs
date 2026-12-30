@@ -9,7 +9,7 @@ mod tools;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{Arc, atomic::{AtomicU64, Ordering::{Acquire,Release,Relaxed}}},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,7 @@ use strata_core::{
     scan::{self, BIN, Env, Fate, Item, LAYER_COUNT, Layer, Report},
     state::{self, How, Settings},
     system_junk,
-    vitals::{self, Disk, Process, Sample, Sampler},
+    vitals::{self, Disk, GpuProcess, GpuProcesses, GpuReader, GpuStatus, Process, Sample, Sampler},
     when,
 };
 
@@ -97,6 +97,7 @@ const PATIENCE: Duration = Duration::from_secs(4);
 enum SortBy {
     Cpu,
     Memory,
+    Gpu,
 }
 
 struct Cleaning {
@@ -182,6 +183,10 @@ pub struct Strata {
     sort: SortBy,
     processes_cpu: Arc<Vec<Process>>,
     processes_memory: Arc<Vec<Process>>,
+    processes_gpu: Arc<GpuProcesses>,
+    gpu_request: Arc<AtomicU64>,
+    gpu_generation: u64,
+    gpu_sampling: Option<Task<()>>,
     memory_detail: Option<(Process,String)>,
     /// Seconds shown. It grows with the first minute of readings.
     span: Spring,
@@ -282,6 +287,10 @@ impl Strata {
             sort: SortBy::Cpu,
             processes_cpu:Arc::new(Vec::new()),
             processes_memory:Arc::new(Vec::new()),
+            processes_gpu:Arc::default(),
+            gpu_request:Arc::new(AtomicU64::new(0)),
+            gpu_generation:0,
+            gpu_sampling:None,
             memory_detail:None,
             span: Spring::calm(FIRST_SPAN, 0.01),
             clock: 0.0,
@@ -480,6 +489,85 @@ impl Strata {
         cx.notify();
     }
 
+    fn refresh_gpu_selection(&mut self) {
+        let active=self.view==View::Vitals && self.sort==SortBy::Gpu && self.side.processes && !self.staged;
+        let was=self.gpu_request.load(Acquire)!=0;
+        if active==was{return;}
+        self.processes_gpu=Arc::default();
+        if active {
+            self.gpu_generation=self.gpu_generation.wrapping_add(1).max(1);
+            self.gpu_request.store(self.gpu_generation,Release);
+            crate::start::trace("GPU process polling started");
+        } else {
+            self.gpu_request.store(0,Release);
+            crate::start::trace("GPU process polling paused");
+        }
+    }
+
+    /// Driver calls can stall on kernel/driver activity. A separate single GPU
+    /// worker never delays the ordinary CPU/memory/flow sampling loop, and an
+    /// old in-flight call cannot start another worker during a quick reopen.
+    fn start_gpu_sampling(&mut self,cx:&mut Context<Self>) {
+        if self.gpu_sampling.is_some() || self.gpu_request.load(Acquire)==0{return;}
+        let requested=self.gpu_request.clone();
+        self.gpu_sampling=Some(cx.spawn(async move |this,cx| {
+            let mut reader:Option<GpuReader>=None;
+            loop {
+                let snapshot=this.update(cx,|this,_|(this.gpu_request.load(Acquire),this.processes_cpu.clone()));
+                let Ok((epoch,groups))=snapshot else{return;};
+                if epoch==0 {
+                    if let Some(old)=reader.take(){cx.background_executor().spawn(async move{drop(old)}).await;}
+                    let stopped=this.update(cx,|this,_|{
+                        if this.gpu_request.load(Acquire)==0 {this.gpu_sampling=None;true}else{false}
+                    });
+                    if stopped.unwrap_or(true){return;}else{continue;}
+                }
+                if groups.is_empty(){cx.background_executor().timer(Duration::from_millis(300)).await;continue;}
+                let request=requested.clone();
+                let mut worker=reader.take();
+                let (back,report)=cx.background_executor().spawn(async move{
+                    if request.load(Acquire)!=epoch{return(worker,None);}
+                    if worker.as_ref().is_none_or(|g|g.generation()!=epoch){worker=Some(GpuReader::new(epoch));}
+                    let report=worker.as_mut().and_then(|g|g.read_if_due(&groups,&request));
+                    (worker,report)
+                }).await;
+                reader=back;
+                if let Some(report)=report {
+                    let alive=this.update(cx,|this,cx|{
+                        if this.gpu_request.load(Acquire)!=epoch{return;}
+                        this.processes_gpu=Arc::new(report);
+                        let newest=this.processes_cpu.clone();
+                        this.retain_gpu_groups(&newest);
+                        if std::env::var_os("STRATA_TRACE").is_some(){
+                            crate::start::trace(&format!("GPU process reading published ({:?}, {} rows)",this.processes_gpu.status,this.processes_gpu.rows.len()));
+                        }
+                        cx.notify();
+                    });
+                    if alive.is_err(){return;}
+                }
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+            }
+        }));
+    }
+
+    fn retain_gpu_groups(&mut self,groups:&[Process]) {
+        if self.gpu_request.load(Acquire)==0||self.processes_gpu.status==GpuStatus::Fixture||self.processes_gpu.rows.is_empty(){return;}
+        let current:HashMap<_,_>=groups.iter().flat_map(|p|p.members.iter().map(move |m|((m.pid,m.started),p))).collect();
+        // If even one reviewed member changed, its contribution may be stale.
+        // Wait for the next GPU sample rather than displaying the wrong group.
+        let report=Arc::make_mut(&mut self.processes_gpu);
+        let before=report.rows.len();
+        report.rows.retain(|row|{
+            let Some(m)=row.process.members.first()else{return false;};
+            current.get(&(m.pid,m.started)).is_some_and(|p|row.process.same_group(p)
+                &&row.process.members.len()==p.members.len()
+                &&row.process.members.iter().all(|m|p.members.contains(m)))
+        });
+        if report.rows.len()!=before {
+            report.status=if report.rows.is_empty(){GpuStatus::Reading}else{GpuStatus::Partial};
+        }
+    }
+
     fn start_sampling(&mut self, cx: &mut Context<Self>) {
         if self.sampling.is_some() {
             return;
@@ -517,6 +605,7 @@ impl Strata {
                     }
                     this.processes_cpu=Arc::new(cpu);
                     this.processes_memory=Arc::new(mem);
+                    this.retain_gpu_groups(&sample.processes);
                     this.samples.push_back(sample);
                     while this.samples.len() > HISTORY + 1 {
                         this.samples.pop_front();
@@ -639,6 +728,7 @@ impl Strata {
     fn show(&mut self, view: View, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.view, view);
         self.confirming = false;
+        self.refresh_gpu_selection();
         if view == View::Vitals {
             if before != view {
                 self.samples.clear();
@@ -667,6 +757,7 @@ impl Strata {
             return;
         }
         self.staged = on;
+        self.refresh_gpu_selection();
         if on {
             self.show(View::Vitals, cx);
             self.focus_tool_input(window, cx);
@@ -2254,6 +2345,7 @@ impl Strata {
                     .aria_selected(active)
                     .tab_index(0)
                     .flex_1()
+                    .min_w_0()
                     .h(px(32.0))
                     .flex()
                     .items_center()
@@ -2266,22 +2358,26 @@ impl Strata {
                     .when(active, |choice| choice.bg(colors.paper.alpha(1.0)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.sort = sort;
+                        this.refresh_gpu_selection();
                         cx.notify();
                     }))
                     .child(label)
             };
-        let processes=match self.sort { SortBy::Cpu=>self.processes_cpu.clone(),SortBy::Memory=>self.processes_memory.clone() };
-        let total = sample.map_or(1, |sample| sample.memory.total.max(1));
-        let largest = processes.first().map_or(1.0, |first| self.share_of(first, total)).max(0.02);
-        let count = processes.len();
+        let gpu=self.processes_gpu.clone();
         let palette = *colors;
-        let list = uniform_list(
-            "processes",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range.map(|ix| this.process_row(ix, &processes[ix], largest, total, &palette, cx)).collect::<Vec<_>>()
-            }),
-        );
+        let list = if self.sort==SortBy::Gpu {
+            let report=gpu.clone();
+            uniform_list("gpu-processes",report.rows.len(),cx.processor(move |this,range:std::ops::Range<usize>,_,cx|{
+                range.map(|ix|this.gpu_process_row(ix,&report.rows[ix],&palette,cx)).collect::<Vec<_>>()
+            }))
+        } else {
+            let processes=if self.sort==SortBy::Cpu {self.processes_cpu.clone()}else{self.processes_memory.clone()};
+            let total = sample.map_or(1, |sample| sample.memory.total.max(1));
+            let largest = processes.first().map_or(1.0, |first| self.share_of(first, total)).max(0.02);
+            uniform_list("processes",processes.len(),cx.processor(move |this,range:std::ops::Range<usize>,_,cx|{
+                range.map(|ix|this.process_row(ix,&processes[ix],largest,total,&palette,cx)).collect::<Vec<_>>()
+            }))
+        };
         panel_frame(colors, self.side.width, self.processes_out(), self.panel_top)
             .child(
                 div()
@@ -2317,17 +2413,95 @@ impl Strata {
                             .rounded(px(7.0))
                             .bg(colors.well.alpha(1.0))
                             .child(choice("sort-cpu", "CPU", SortBy::Cpu, cx))
-                            .child(choice("sort-memory", if cfg!(target_os="linux") {"Memory · RSS"}else{"Memory"}, SortBy::Memory, cx)),
+                                   .child(choice("sort-memory", if cfg!(target_os="linux") && self.side.width>=380.0 {"Memory · RSS"}else{"Memory"}, SortBy::Memory, cx))
+                            .child(choice("sort-gpu", "GPU", SortBy::Gpu, cx)),
                     )
-                    .when(self.sort==SortBy::Memory && cfg!(target_os="linux"), |p| p.child(
-                        div().h(px(44.0)).flex().flex_col().gap(px(3.0)).pb(px(8.0)).text_size(px(12.0))
-                            .child(div().text_color(colors.muted.alpha(1.0)).child("RSS may count shared memory twice."))
-                            .child(div().min_w_0().truncate().child(self.memory_detail.as_ref().map_or_else(
-                                ||"Select a process to measure PSS.".into(),
-                                |(process,detail)|format!("{detail} · {}",process.name))))))
-                    .when(self.sort==SortBy::Memory && cfg!(windows),|p|p.child(div().text_size(px(12.0)).pb(px(8.0)).text_color(colors.muted.alpha(1.0)).child("Private working set when available."))) ,
-            )
-            .child(self.listed("processes-bar", 0, list, colors, cx))
+                    .child(self.process_metric_header(&gpu, colors))
+             )
+             .when(self.sort==SortBy::Gpu && gpu.rows.is_empty(), |p|p.child(
+                 div().flex_1().min_h_0().px(px(24.0)).pt(px(18.0)).text_size(px(13.5))
+                     .text_color(colors.muted.alpha(1.0)).child(match gpu.status {
+                         GpuStatus::Reading=>"Waiting for GPU data",
+                         GpuStatus::Unavailable=>"This driver does not expose readable process counters.",
+                         GpuStatus::Partial=>"No GPU clients could be read. Some counters or permissions are missing.",
+                         GpuStatus::Ready=>"No GPU clients reported.",
+                         GpuStatus::Fixture=>"No simulated GPU clients.",
+                     })))
+             .when(self.sort!=SortBy::Gpu || !gpu.rows.is_empty(), |p|p.child(
+                 self.listed(if self.sort==SortBy::Gpu {"gpu-processes-bar"}else{"processes-bar"},0,list,colors,cx)))
+             .when(self.sort==SortBy::Gpu,|p|p.child(div().flex_none().px(px(24.0)).pt(px(6.0)).pb(px(12.0))
+                 .text_size(px(11.5)).text_color(colors.muted.alpha(1.0))
+                 .child("GPU mem is driver-reported; shared memory may overlap.")))
+    }
+
+    /// Keep the list top fixed when changing metrics; no shifting the rows.
+    fn process_metric_header(&self,gpu:&GpuProcesses,colors:&Palette)->Div {
+        let muted=colors.muted.alpha(1.0);
+        let line=|s:String|div().min_w_0().truncate().text_color(muted).child(s);
+        let mut header=div().h(px(46.0)).flex().flex_col().gap(px(4.0)).pb(px(8.0)).text_size(px(12.0));
+        match self.sort {
+            SortBy::Cpu=>{header=header.child(line("CPU share across all logical cores".into()));}
+            SortBy::Memory=>{
+                if cfg!(target_os="linux"){
+                    header=header.child(line("RSS may count shared memory twice.".into()))
+                        .child(line(self.memory_detail.as_ref().map_or_else(
+                            ||"Select a process to measure PSS.".into(),
+                            |(process,detail)|format!("{detail} · {}",process.name))));
+                }else if cfg!(windows){
+                    header=header.child(line("Private working set when available.".into()));
+                }
+            }
+            SortBy::Gpu=>{
+                let status=match gpu.status {
+                    GpuStatus::Reading=>"Taking the first GPU reading".into(),
+                    GpuStatus::Unavailable=>"GPU counters unavailable".into(),
+                    GpuStatus::Partial=>format!("Partial · — unknown · {}",gpu.source),
+                    GpuStatus::Ready=>format!("Busiest engine · {}",gpu.source),
+                    GpuStatus::Fixture=>"SIMULATED · demo only".into(),
+                };
+                header=header.child(line(status)).child(
+                    div().flex().items_center().gap(px(8.0)).text_color(muted)
+                        .child(div().flex_1().min_w_0().child("App"))
+                        .child(div().w(px(58.0)).flex_none().text_right().child("GPU %"))
+                        .child(div().w(px(88.0)).flex_none().text_right().child("GPU mem")));
+            }
+        }
+        header
+    }
+
+    fn gpu_process_row(&self,ix:usize,row:&GpuProcess,colors:&Palette,cx:&mut Context<Self>)->AnyElement {
+        let process=&row.process;
+        if let Some((reviewed,ending))=&self.ending && !matches!(ending,Ending::Asking) && reviewed.same_group(process) {
+            return self.ending_row(reviewed,ending,colors,cx).into_any_element();
+        }
+        let target=process.clone();
+        let group:SharedString=format!("gpu-process-{ix}").into();
+        let can_review=end::review_refusal(process).is_none();
+        let busy=row.busy.filter(|v|*v>0.0||!row.busy_incomplete).map_or_else(||"—".into(),|v|
+            if v>0.0&&v<0.001 {if row.busy_incomplete{"—".into()}else{"<0.1%".into()}}
+            else {format!("{}{:.1}%",if row.busy_incomplete{"≥"}else{""},v*100.0)});
+        let memory=row.memory.filter(|v|*v>0||!row.memory_incomplete).map_or_else(||"—".into(),|v|
+            format!("{}{}",if row.memory_incomplete{"≥"}else{""},if v>0&&v<(1<<20){format::bytes(v)}else{format::memory(v)}));
+        let metric=|s:String,width:f32,known:bool|div().w(px(width)).flex_none().min_w_0().truncate()
+            .text_right().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
+            .text_color(if known{colors.ink.alpha(1.0)}else{colors.muted.alpha(1.0)}).child(s);
+        div().id(("gpu-process-row",ix)).group(group.clone()).relative().w_full().px(px(24.0)).h(px(46.0))
+            .flex_none().flex().items_center().gap(px(8.0))
+            .child(div().relative().flex_1().min_w_0().flex().items_center().gap(px(5.0)).text_size(px(14.0))
+                .child(div().min_w_0().truncate().child(process.name.clone()))
+                .when(process.count>1,|r|r.child(div().flex_none().text_color(colors.muted.alpha(1.0)).child(format!("× {}",process.count))))
+                .when(can_review,|r|r.child(
+                    div().absolute().right_0().invisible().group_hover(group,|style|style.visible())
+                        .bg(colors.paper.alpha(1.0)).rounded(px(5.0))
+                        .child(quiet(button(("end-gpu",ix),"End"),colors).h(px(26.0)).px(px(9.0)).text_size(px(12.0))
+                            .on_click(cx.listener(move |this,_,_,cx|{
+                                cx.stop_propagation();
+                                if end::review_refusal(&target).is_none(){this.ending=Some((target.clone(),Ending::Asking));cx.notify();}
+                            })))) ))
+            .child(metric(busy,58.0,row.busy.is_some()))
+            .child(metric(memory,88.0,row.memory.is_some()))
+            .when_some(row.busy,|r,busy|r.child(size_bar(busy,colors.heat(busy),24.0,colors).right(px(24.0))))
+            .into_any_element()
     }
 
     fn process_row(
@@ -2343,6 +2517,7 @@ impl Strata {
         let color = match self.sort {
             SortBy::Cpu => colors.heat(process.cpu * 2.0),
             SortBy::Memory => colors.water,
+            SortBy::Gpu => colors.water,
         };
         if let Some((reviewed, ending)) = &self.ending
             && !matches!(ending, Ending::Asking)
@@ -2420,6 +2595,7 @@ impl Strata {
                     .child(match self.sort {
                         SortBy::Cpu => format!("{:.1}%", process.cpu * 100.0),
                         SortBy::Memory => format::memory(process.memory),
+                        SortBy::Gpu => "—".into(),
                     }),
             )
             .child(size_bar(share / largest, color, 24.0, colors).right(px(24.0)))
@@ -2450,6 +2626,7 @@ impl Strata {
         match self.sort {
             SortBy::Cpu => process.cpu,
             SortBy::Memory => process.memory as f32 / total as f32,
+            SortBy::Gpu => 0.0,
         }
     }
 
@@ -2621,6 +2798,8 @@ impl Strata {
 
 impl Render for Strata {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_gpu_selection();
+        self.start_gpu_sampling(cx);
         let area = window.viewport_size();
         let (width, height) = (f32::from(area.width), f32::from(area.height));
         if self.animate(width, height, cx.reduce_motion()) {

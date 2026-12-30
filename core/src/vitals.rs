@@ -13,6 +13,8 @@ mod platform;
 #[cfg(not(target_os = "macos"))]
 mod nvml;
 
+mod gpu;
+pub use gpu::{GpuProcess, GpuProcesses, GpuReader, GpuStatus};
 pub use platform::*;
 
 use crate::{end::Member, flow::{Battery, Flow}};

@@ -19,6 +19,9 @@ pub struct Member {
     pub started: u64,
 }
 
+#[cfg(windows)]
+pub(crate) fn member_alive(member:Member)->bool { platform::is_running(member) }
+
 /// Without these there is no desktop to go back to.
 const NEEDED: &[&str] = &[
     // Linux
