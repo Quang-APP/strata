@@ -34,14 +34,15 @@ use windows::{
         },
         System::Com::{
             CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-            CoInitializeEx, CoUninitialize,
+            CoInitializeEx, CoTaskMemFree, CoUninitialize,
         },
         UI::Shell::{
             FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS,
             FOF_SILENT,
             FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
             IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-            SHCreateItemFromParsingName, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+            FOLDERID_RecycleBinFolder, SHChangeNotify, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM,
+            SHCNF_IDLIST, SHGetKnownFolderIDList, SHCreateItemFromParsingName, TSF_DELETE_RECYCLE_IF_POSSIBLE,
         },
     },
     core::{HRESULT, PCWSTR, Ref, implement},
@@ -53,12 +54,6 @@ use crate::{
     scan::Env,
     sys::{self, SHARE_ALL, SHARE_PINNED},
 };
-
-#[link(name = "shell32")]
-unsafe extern "system" {
-    /// In `shlobj_core.h`, but not in the metadata the bindings are made from.
-    fn SHUpdateRecycleBinIcon();
-}
 
 /// Folders of the system, of apps, and of the user that Linux doesn't have.
 /// Programs live here, and each has an uninstaller of its own.
@@ -395,10 +390,25 @@ pub fn forget(env: &Env, path: &Path) {
     }
 }
 
-/// Lets the desktop show whether the Recycle Bin is empty now.
+/// Notify Explorer about a change to the virtual Recycle Bin after direct removal.
+/// This notification is best-effort; the actual cleanup result does not depend on
+/// the desktop icon being refreshed.
 pub fn show_trash() {
-    // SAFETY: the call has no preconditions.
-    unsafe { SHUpdateRecycleBinIcon() };
+    // SAFETY: initialize COM for this call and balance a successful initialization.
+    // The Shell allocates its known-folder PIDL, which we free after notifying it.
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_err() {
+            return;
+        }
+        if let Ok(pidl) = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None) {
+            if !pidl.is_null() {
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, Some(pidl.cast()), None);
+                SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_IDLIST, Some(pidl.cast()), None);
+                CoTaskMemFree(Some(pidl.cast()));
+            }
+        }
+        CoUninitialize();
+    }
 }
 
 /// Hands files to the Recycle Bin through the shell, so "Restore" works as always. Getting the
